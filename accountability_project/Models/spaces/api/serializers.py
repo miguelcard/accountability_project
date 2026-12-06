@@ -1,8 +1,9 @@
 import logging
-from django.db import models
+from django.db import models, transaction
 from django.db.models import fields
 from rest_framework import serializers
-from Models.spaces.models import Space, SpaceRole
+from Models.spaces.models import Space, SpaceRole, PendingInvite
+from Models.spaces.api.exceptions import SpaceMemberLimitReached
 from Models.habits.api.serializers import HabitTagSerializer
 from Models.habits.models import BaseHabit, RecurrentHabit
 from Models.habits.api.serializers import GoalSerializerToRead, RecurrentHabitSerializerToRead
@@ -89,6 +90,7 @@ class SpaceSerializer(serializers.ModelSerializer):
 class SpaceSerializerToRead(serializers.ModelSerializer):
     tags = HabitTagSerializer(many=True, read_only=True)
     members_count = serializers.IntegerField(read_only=True)
+    members_limit = serializers.SerializerMethodField()
     habits_count = serializers.IntegerField(read_only=True)
     space_habits = serializers.PrimaryKeyRelatedField(read_only=True, many=True) # possibly create a nested serializer for this one
     creator = SimpleUserSerializer(read_only=True)
@@ -97,9 +99,13 @@ class SpaceSerializerToRead(serializers.ModelSerializer):
         model = Space
         fields = '__all__'
 
+    def get_members_limit(self, obj):
+        return obj.member_limit
+
 class SpaceSerializerToReadWithHabitsAndMembers(serializers.ModelSerializer):
     tags = HabitTagSerializer(many=True, read_only=True)
     members_count = serializers.IntegerField(read_only=True)
+    members_limit = serializers.SerializerMethodField()
     habits_count = serializers.IntegerField(read_only=True)
     members = SimpleUserSerializer(many=True, read_only=True)
     # shows the detailed habits that belong to this space
@@ -125,6 +131,9 @@ class SpaceSerializerToReadWithHabitsAndMembers(serializers.ModelSerializer):
 
         return response_data
 
+    def get_members_limit(self, obj):
+        return obj.member_limit
+
 class SpaceRoleSerializer(serializers.ModelSerializer):
     """
     When the client (frontend) adds a user to a space, it is easier for it to send the users username or email instead of its PK,
@@ -140,8 +149,22 @@ class SpaceRoleSerializer(serializers.ModelSerializer):
         user = self.extract_user_from_username_or_email(validated_data)
         self.check_number_of_spaces_where_user_belongs_orelse_thow_validation_error(user)
 
-        space_role = SpaceRole.objects.create(member=user, **validated_data)  # Create SpaceRole with user instance
+        # Locking the space row serializes concurrent additions so the seat count below cannot go stale
+        with transaction.atomic():
+            space = Space.objects.select_for_update().get(pk=validated_data['space'].pk)
+            self.check_space_has_room_for_user_orelse_throw_validation_error(space, user)
+            space_role = SpaceRole.objects.create(member=user, **validated_data)  # Create SpaceRole with user instance
         return space_role
+
+    def check_space_has_room_for_user_orelse_throw_validation_error(self, space, user):
+        # Someone who is already a member only gets their role changed, it does not take another seat
+        if space.spaceroles.filter(member=user).exists():
+            return
+        # Seats held by valid pending invites count too, except the invite sent to this same user's email
+        # (they already have an account, adding them directly replaces that invite)
+        if space.is_full(include_pending_invites=True, exclude_invite_email=user.email):
+            logger.info(f'SpaceRole Serializer error: space {space.pk} has no seats left (limit "{space.member_limit}"), validation error is thrown')
+            raise SpaceMemberLimitReached(space.member_limit)
     
     def check_number_of_spaces_where_user_belongs_orelse_thow_validation_error(self, user):
         if user and user.spaceroles.count() >= SpaceRole.MAX_BELONGED_SPACES_PER_USER:
@@ -166,6 +189,28 @@ class SpaceRoleSerializer(serializers.ModelSerializer):
                 'username_email': f'No user found with username or email "{username_email}".'
             })
         return user
+
+
+class PendingInviteSerializer(serializers.ModelSerializer):
+    """
+    A pending invite as shown to the members of its space. The token is deliberately NOT exposed:
+    it is the secret that lets someone join the space.
+    Context: 'is_space_admin' (bool) tells whether the request user is an admin of the space.
+    """
+    invited_by_username = serializers.CharField(source='invited_by.username', read_only=True, default=None)
+    can_revoke = serializers.SerializerMethodField()
+
+    class Meta:
+        model = PendingInvite
+        fields = ['id', 'email', 'invited_by_username', 'created_at', 'expires_at', 'can_revoke']
+        read_only_fields = fields
+
+    def get_can_revoke(self, obj):
+        request = self.context.get('request')
+        return bool(
+            self.context.get('is_space_admin')
+            or (request and obj.invited_by_id is not None and obj.invited_by_id == request.user.id)
+        )
 
 
 class SpaceRoleSerializerForEdition(serializers.ModelSerializer):

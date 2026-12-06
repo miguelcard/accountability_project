@@ -4,7 +4,9 @@ import time
 from django.http import request
 from firebase_admin import auth as firebase_auth
 from firebase_admin.exceptions import FirebaseError
+from firebase.authentication import username_required_error
 from Models.spaces.api.api import SpaceRoleCleanupMixin
+from Models.users.profile import create_profile
 from Models.spaces.models import PendingInvite, SpaceRole
 from rest_framework.permissions import IsAdminUser
 from Models.users.models import User, Tag, Language
@@ -27,9 +29,31 @@ ACCOUNT_DELETE_MAX_AUTH_AGE_SECONDS = 5 * 60
 
 class LoggedInUserApiView(generics.RetrieveUpdateDestroyAPIView):
     serializer_class = UserSerializer
+    # A guest without a Django user yet may read their (pending) profile and choose a username here.
+    allow_provisional_user = True
 
     def get_object(self):
         return self.request.user
+
+    def retrieve(self, request, *args, **kwargs):
+        user = request.user
+        if user.profile_pending:
+            # No Django user exists yet: tell the client the username still has to be chosen
+            return Response({
+                'id': None,
+                'username': None,
+                'email': None if user.is_anonymous_firebase_user else user.email,
+                'is_anonymous_firebase_user': user.is_anonymous_firebase_user,
+                'profile_pending': True,
+            })
+        return super().retrieve(request, *args, **kwargs)
+
+    def update(self, request, *args, **kwargs):
+        if request.user.profile_pending:
+            # Choosing a username is what creates the user (only username is read, anything else is ignored)
+            user = create_profile(request.auth, request.data.get('username'))
+            return Response(GetAuthenticatedUserSerializer(user).data)
+        return super().update(request, *args, **kwargs)
 
     def delete(self, request, *args, **kwargs):
         """
@@ -43,6 +67,9 @@ class LoggedInUserApiView(generics.RetrieveUpdateDestroyAPIView):
           everything is rolled back so the user can simply retry.
         """
         user = request.user
+
+        if user.profile_pending:
+            raise username_required_error()
 
         if not user.is_anonymous_firebase_user and not self._signed_in_recently(request):
             return Response(
@@ -176,6 +203,7 @@ class CheckEmailUsernameView(generics.RetrieveAPIView):
     """
     
     permission_classes = (permissions.AllowAny,)
+    allow_provisional_user = True  # harmless: it only answers whether a username / email is taken
 
     
     def retrieve(self, request, *args, **kwargs):

@@ -7,9 +7,11 @@ from django.db import transaction
 from firebase_admin import auth as firebase_auth
 from django.utils import timezone
 from rest_framework import generics, status
-from Models.spaces.models import Space, SpaceRole, PendingInvite, PENDING_INVITE_EXPIRY_DAYS
+from Models.spaces.models import Space, SpaceRole, PendingInvite, PENDING_INVITE_EXPIRY_DAYS, is_member_limit_error
 from Models.users.models import User
-from Models.spaces.api.serializers import SimpleUserSerializer, SpaceSerializer, SpaceSerializerToReadWithHabitsAndMembers, SpaceRoleSerializer, SpaceRoleSerializerForEdition
+from Models.users.profile import create_profile
+from Models.spaces.api.exceptions import SpaceMemberLimitReached
+from Models.spaces.api.serializers import SimpleUserSerializer, SpaceSerializer, SpaceSerializerToReadWithHabitsAndMembers, SpaceRoleSerializer, SpaceRoleSerializerForEdition, PendingInviteSerializer
 from django.db.models import Q
 from Models.spaces.api.pagination import SpacesPagination, SpaceHabitsPagination, GenericPagination
 from Models.habits.models import CheckMark, RecurrentHabitConfigHistory
@@ -20,7 +22,7 @@ from Models.habits.api.serializers import GoalSerializerToRead, RecurrentHabitSe
 from rest_framework.response import Response
 from rest_framework.permissions import IsAuthenticated
 from Models.spaces.api.permissions import BelongsToSpaceFromSpaceRole, HasEqualOrHigherRoleAsNewUser, IsSpaceAdminWhereSpaceRoleBelongsOrReadOnly
-from rest_framework.exceptions import NotFound
+from rest_framework.exceptions import NotFound, PermissionDenied
 from django.core.exceptions import ValidationError
 from rest_framework.exceptions import ValidationError as DRFValidationError
 from django_ratelimit.decorators import ratelimit
@@ -241,8 +243,23 @@ class SpaceRoleInviteApiView(generics.CreateAPIView):
     # "no user found" error is raised) is never invoked during is_valid(). If user-resolution
     # logic is ever moved into the serializer's validate(), the new-email invite branch below
     # would break silently — keep that logic in create()/perform_create() only.
-    @method_decorator(ratelimit(key='user', rate='10/h', method='POST', block=True))
+    @method_decorator(ratelimit(key='user', rate='10/h', method='POST', block=False))
     def create(self, request, *args, **kwargs):
+        # django-ratelimit sets request.limited = True when the rate is exceeded. Answer with the same
+        # structured 429 as space creation so the frontend can show a readable message instead of a bare 403.
+        if getattr(request, 'limited', False):
+            logger.warning('Rate limit exceeded for space invites. user=%s', request.user)
+            return Response(
+                {
+                    'detail': 'Too many invitations sent. Please try again later.',
+                    'error': {
+                        'code': 'RATE_LIMIT_EXCEEDED',
+                        'meta': {'limit': 10, 'window': '1 hour', 'action': 'invitations'},
+                    },
+                },
+                status=status.HTTP_429_TOO_MANY_REQUESTS,
+            )
+
         username_email = request.data.get('username_email', '').strip()
 
         # Only intercept when the input looks like an email and no user has that email yet.
@@ -257,7 +274,14 @@ class SpaceRoleInviteApiView(generics.CreateAPIView):
             # itself happens outside the transaction (external I/O should not hold a DB lock),
             # and is rolled back manually via invite.delete() below if it fails.
             with transaction.atomic():
+                # Lock the space row so two simultaneous invites cannot both take the last seat
+                Space.objects.select_for_update().get(pk=space.pk)
                 PendingInvite.objects.filter(email__iexact=username_email, space=space, accepted=False).delete()
+                # The replaced invite is already deleted above, so a re-invite never counts against itself.
+                # If this raises, the atomic block rolls back and the old invite is kept.
+                if space.is_full(include_pending_invites=True):
+                    logger.info(f'Invite to {username_email} rejected, space {space.id} has no seats left (limit "{space.member_limit}")')
+                    raise SpaceMemberLimitReached(space.member_limit)
                 invite = PendingInvite.objects.create(
                     email=username_email,
                     space=space,
@@ -309,6 +333,8 @@ class SpaceRoleInviteApiView(generics.CreateAPIView):
             logger.info(f'saving new space role for invited user {spaceRole.member.username} on space {spaceRole.space.id}')
             self._notify_added_to_space(spaceRole)
         except ValidationError as error:
+            if is_member_limit_error(error):
+                raise SpaceMemberLimitReached(serializer.validated_data['space'].member_limit)
             logger.info(f'spaceRole could not be created because it invited user exceeds the max amount of spaces he can belong to')
             raise DRFValidationError({"errors": error.message_dict})
 
@@ -453,6 +479,61 @@ class CalendarAPIView(generics.ListAPIView):
         return space.space_habits.select_subclasses()
 
 
+# GET — pending invites that are currently holding a seat in the space
+class SpacePendingInvitesListApiView(generics.ListAPIView):
+    """
+    Lists the unaccepted, unexpired invites of a space the user belongs to. They are the invites that
+    count towards the space member limit. The invite token is never returned.
+
+    GET /v1/spaces/{space_pk}/invites/
+    """
+    serializer_class = PendingInviteSerializer
+    pagination_class = GenericPagination
+
+    def get_space(self):
+        if not hasattr(self, '_space'):
+            self._space = get_object_or_404(Space, id=self.kwargs.get("space_pk"), members=self.request.user)
+        return self._space
+
+    def get_queryset(self):
+        return self.get_space().valid_pending_invites().select_related('invited_by')
+
+    def get_serializer_context(self):
+        context = super().get_serializer_context()
+        context['is_space_admin'] = self.get_space().spaceroles.filter(member=self.request.user, role='admin').exists()
+        return context
+
+
+# DELETE — revoke a pending invite so its seat is freed and its link stops working
+class SpacePendingInviteRevokeApiView(generics.GenericAPIView):
+    """
+    Revokes a pending (unaccepted) invite. Allowed to the admins of the space and to the person who sent
+    the invite. Accepted invites are history and cannot be revoked.
+
+    DELETE /v1/spaces/{space_pk}/invites/{invite_pk}
+    """
+    permission_classes = [IsAuthenticated]
+
+    @transaction.atomic
+    def delete(self, request, space_pk=None, invite_pk=None):
+        space = get_object_or_404(Space, pk=space_pk, members=request.user)
+        # Locked like in InviteAcceptApiView so a revoke and an accept of the same invite cannot both succeed
+        invite = get_object_or_404(
+            PendingInvite.objects.select_for_update(), pk=invite_pk, space=space, accepted=False
+        )
+
+        is_admin = space.spaceroles.filter(member=request.user, role='admin').exists()
+        if not (is_admin or invite.invited_by_id == request.user.id):
+            raise PermissionDenied('Only a space admin or the person who sent the invite can revoke it.')
+
+        invite.delete()
+        logger.info(
+            "User %s revoked pending invite id=%s email=%s from space %s",
+            request.user.username, invite_pk, invite.email, space.id,
+        )
+        return Response(status=status.HTTP_204_NO_CONTENT)
+
+
 # GET — validate a pending invite token and return masked email + space name
 class InviteDetailsApiView(generics.GenericAPIView):
     """
@@ -462,6 +543,7 @@ class InviteDetailsApiView(generics.GenericAPIView):
     GET /v1/invites/details/?token=<uuid>
     """
     permission_classes = [IsAuthenticated]
+    allow_provisional_user = True  # the invited person is still a guest (no Django user yet) at this point
 
     @method_decorator(ratelimit(key='ip', rate='60/h', method='GET', block=True))
     def get(self, request, *args, **kwargs):
@@ -513,18 +595,30 @@ def _mark_firebase_email_verified(firebase_uid):
         logger.warning('Could not mark Firebase email as verified for uid=%s', firebase_uid, exc_info=True)
 
 
+def _user_or_firebase_uid_key(group, request):
+    """
+    Rate limit key per person. The built-in 'user' key is the user's pk, which is None for a guest
+    who has no Django user yet, so every such guest would share one bucket.
+    """
+    return str(request.user.pk or request.user.firebase_uid)
+
+
 # POST — accept a pending invite after the user has created an account
 class InviteAcceptApiView(generics.GenericAPIView):
     """
     Accepts a pending invite and creates a SpaceRole for the authenticated user.
     The user must have already signed up (i.e. must not be anonymous).
 
+    A person who signed up through the invite link has no Django user yet: it is created here, with the
+    `username` they chose, together with the membership (nothing is saved if either fails).
+
     POST /v1/invites/accept/
-    Body: { "token": "<uuid>" }
+    Body: { "token": "<uuid>", "username": "<chosen username, required when the user has no profile yet>" }
     """
     permission_classes = [IsAuthenticated]
+    allow_provisional_user = True
 
-    @method_decorator(ratelimit(key='user', rate='20/h', method='POST', block=True))
+    @method_decorator(ratelimit(key=_user_or_firebase_uid_key, rate='20/h', method='POST', block=True))
     @transaction.atomic
     def post(self, request, *args, **kwargs):
         token = request.data.get('token', '').strip()
@@ -557,9 +651,17 @@ class InviteAcceptApiView(generics.GenericAPIView):
                 status=status.HTTP_403_FORBIDDEN,
             )
 
+        user = request.user
+        if user.profile_pending:
+            # First time this person is persisted: create their user with the username they chose.
+            # Raises 400 (username missing/invalid/taken) and rolls everything back.
+            user = create_profile(request.auth, request.data.get('username'))
+
         try:
-            SpaceRole.objects.create(member=request.user, space=invite.space, role='member')
+            SpaceRole.objects.create(member=user, space=invite.space, role='member')
         except ValidationError as error:
+            if is_member_limit_error(error):
+                raise SpaceMemberLimitReached(invite.space.member_limit)
             raise DRFValidationError({"errors": error.message_dict})
 
         invite.accepted = True
@@ -568,12 +670,12 @@ class InviteAcceptApiView(generics.GenericAPIView):
 
         # The invite was mailed to this address and the email matched above, so ownership of it is
         # proven: mark it verified in Firebase so the user is not asked to verify it again.
-        if request.user.firebase_uid:
-            transaction.on_commit(lambda uid=request.user.firebase_uid: _mark_firebase_email_verified(uid))
+        if user.firebase_uid:
+            transaction.on_commit(lambda uid=user.firebase_uid: _mark_firebase_email_verified(uid))
 
         logger.info(
             "User %s accepted invite to space %s (invite id=%s)",
-            request.user.username, invite.space.id, invite.id,
+            user.username, invite.space.id, invite.id,
         )
         return Response(
             {"detail": f"Successfully joined space '{invite.space.name}'.", "space_id": invite.space.id},

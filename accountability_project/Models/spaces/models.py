@@ -1,6 +1,6 @@
 import logging
 import uuid
-from django.db import models
+from django.db import models, transaction
 from django.utils import timezone
 from datetime import timedelta
 from Models.users.models import User
@@ -9,6 +9,37 @@ from django.core.exceptions import ValidationError
 logger = logging.getLogger(__name__)
 
 MAX_CREATED_SPACES_PER_USER = 3
+# Total members (creator included) a single space can have on the free tier
+MAX_MEMBERS_PER_SPACE_FREE_TIER = 7
+SPACE_MEMBER_LIMIT_REACHED_CODE = 'SPACE_MEMBER_LIMIT_REACHED'
+
+
+def get_member_limit(space):
+    """
+    Single place that decides how many members a space can have.
+    Everything that enforces or displays the limit goes through here, so when paid plans exist
+    only this function needs to look at the space creator's plan.
+    """
+    return MAX_MEMBERS_PER_SPACE_FREE_TIER
+
+
+def member_limit_validation_error(limit):
+    """Builds the ValidationError raised when a space already has the maximum members its plan allows."""
+    message = (
+        f'This space has reached the maximum of {limit} members on the free tier. '
+        f'No more people can be added or invited.'
+    )
+    return ValidationError({'error': ValidationError(message, code=SPACE_MEMBER_LIMIT_REACHED_CODE)})
+
+
+def is_member_limit_error(error):
+    """True if a (possibly re-wrapped by full_clean) ValidationError is the space member limit one."""
+    return any(
+        getattr(e, 'code', None) == SPACE_MEMBER_LIMIT_REACHED_CODE
+        for errors in getattr(error, 'error_dict', {}).values()
+        for e in errors
+    )
+
 
 class Space(models.Model):
 
@@ -29,6 +60,28 @@ class Space(models.Model):
         verbose_name_plural = 'Spaces'
         ordering = ['-created_at']
         db_table = 'space'
+
+    @property
+    def member_limit(self):
+        return get_member_limit(self)
+
+    def valid_pending_invites(self, exclude_email=None):
+        """Unaccepted, unexpired invites. They hold a seat until they are accepted or expire."""
+        invites = self.pending_invites.filter(accepted=False, expires_at__gt=timezone.now())
+        if exclude_email:
+            invites = invites.exclude(email__iexact=exclude_email)
+        return invites
+
+    def is_full(self, include_pending_invites=False, exclude_invite_email=None):
+        """
+        True when no more members can be added. With include_pending_invites the seats reserved by
+        valid pending invites also count; exclude_invite_email ignores the invite of that email
+        (e.g. the one being replaced, or the one belonging to the user about to be added).
+        """
+        occupied = self.spaceroles.count()
+        if include_pending_invites:
+            occupied += self.valid_pending_invites(exclude_email=exclude_invite_email).count()
+        return occupied >= self.member_limit
 
     # This save method is called everytime a space is created or edited (saved)
     # Checks that the user creating one space (free tier) has not surpassed the limits of the maximum amout of spaces he can create MAX_CREATED_SPACES_PER_USER
@@ -104,15 +157,27 @@ class SpaceRole(models.Model):
                                 f'{self.MAX_BELONGED_SPACES_PER_USER} spaces for the free tier.'
                     })
 
+            # 3) members of the target space (creator included), hard ceiling for every path that adds a member.
+            # Pending invites are not counted here: an invite being accepted already holds its own seat.
+            if self.space_id and self.space.is_full():
+                logger.info(f'Space {self.space_id} already has the maximum of "{self.space.member_limit}" members, validation error is thrown')
+                raise member_limit_validation_error(self.space.member_limit)
+
     #  User can have only one "SpaceRole" in each space so any previous one is overwriten if it exists
     def save(self, *args, **kwargs):
-        roles_between_user_space = SpaceRole.objects.filter(member=self.member, space=self.space)
-        if roles_between_user_space.exists():
-            roles_between_user_space.delete()
+        # Atomic so a failed validation also restores the role deleted below, and the space row is locked
+        # so two simultaneous additions cannot both pass the member limit check.
+        with transaction.atomic():
+            if self.space_id:
+                Space.objects.select_for_update().get(pk=self.space_id)
 
-        # full_clean() will call clean() and also check any other model‑level validators
-        self.full_clean()
-        super(SpaceRole, self).save(*args, **kwargs)
+            roles_between_user_space = SpaceRole.objects.filter(member=self.member, space=self.space)
+            if roles_between_user_space.exists():
+                roles_between_user_space.delete()
+
+            # full_clean() will call clean() and also check any other model‑level validators
+            self.full_clean()
+            super(SpaceRole, self).save(*args, **kwargs)
 
     class Meta:
         verbose_name = 'Space Role'

@@ -107,6 +107,15 @@ class User(AbstractBaseUser, PermissionsMixin):
     def natural_key(self):
         return (self.firebase_uid or self.email,)
 
+    @property
+    def profile_pending(self) -> bool:
+        """
+        True for the unsaved placeholder user of a Firebase account that has no Django user yet, i.e.
+        a guest who has not chosen a username (see firebase.authentication). Such a user is never
+        persisted until Models.users.profile.create_profile is called.
+        """
+        return self.pk is None
+
     def __str__(self):
         identifier = self.username or self.firebase_uid or self.email or 'no-id'
         return f'[{self.id}] {identifier} ({self.created_at})'

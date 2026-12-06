@@ -1,18 +1,19 @@
 from datetime import timedelta
 from io import StringIO
+from threading import Barrier, Thread
 from unittest.mock import patch
 
 from django.core.management import call_command
-from django.db import transaction
+from django.db import connection, transaction
 from django.core.management.base import CommandError
-from django.test import TestCase
+from django.test import TestCase, TransactionTestCase, skipUnlessDBFeature
 from django.core.exceptions import ValidationError
 from django.urls import reverse
 from django.utils import timezone
 from rest_framework.test import APIClient
 
 from Models.users.models import User
-from .models import Space, SpaceRole, PendingInvite, MAX_CREATED_SPACES_PER_USER
+from .models import Space, SpaceRole, PendingInvite, MAX_CREATED_SPACES_PER_USER, MAX_MEMBERS_PER_SPACE_FREE_TIER, is_member_limit_error
 
 
 # ─── Helpers ──────────────────────────────────────────────────────────────────
@@ -598,3 +599,400 @@ class SpaceAddedPushTests(TestCase):
         self.assertEqual(resp.status_code, 400)
         self.assertEqual(SpaceRole.objects.count(), resp_before)
         mock_notify.assert_not_called()
+
+
+# ─── Max members per space (free tier) ───────────────────────────────────────
+
+class SpaceMemberLimitTests(TestCase):
+    def setUp(self):
+        self.client = APIClient()
+        self.limit = MAX_MEMBERS_PER_SPACE_FREE_TIER
+        self.admin = make_user('limit_admin', 'limit_admin@test.com')
+        self.space = make_space(self.admin)  # 1 member (the creator)
+        self.client.force_authenticate(user=self.admin)
+        self.url = reverse('spacerole-invite')
+
+    def _add_members(self, total_members):
+        """Adds users straight through the model until the space has `total_members` members."""
+        n = self.space.spaceroles.count()
+        while n < total_members:
+            n += 1
+            user = make_user(f'filler{n}', f'filler{n}@test.com')
+            SpaceRole.objects.create(member=user, space=self.space, role='member')
+
+    def _pending(self, email, **extra):
+        return PendingInvite.objects.create(email=email, space=self.space, invited_by=self.admin, **extra)
+
+    def _assert_limit_error(self, resp):
+        self.assertEqual(resp.status_code, 400)
+        self.assertEqual(resp.data['error']['code'], 'SPACE_MEMBER_LIMIT_REACHED')
+        self.assertEqual(resp.data['error']['meta']['limit'], self.limit)
+
+    # model level
+
+    def test_free_tier_limit_is_seven(self):
+        self.assertEqual(self.space.member_limit, 7)
+
+    def test_space_can_fill_up_to_the_limit(self):
+        self._add_members(self.limit)
+        self.assertEqual(self.space.spaceroles.count(), self.limit)
+
+    def test_model_rejects_member_over_the_limit(self):
+        self._add_members(self.limit)
+        extra = make_user('one_too_many', 'one_too_many@test.com')
+        with self.assertRaises(ValidationError) as ctx:
+            SpaceRole.objects.create(member=extra, space=self.space, role='member')
+        self.assertTrue(is_member_limit_error(ctx.exception))
+        self.assertFalse(SpaceRole.objects.filter(member=extra, space=self.space).exists())
+
+    def test_model_allows_changing_role_of_existing_member_in_full_space(self):
+        self._add_members(self.limit)
+        role = self.space.spaceroles.exclude(member=self.admin).first()
+        role.role = 'admin'
+        role.save()
+        role.refresh_from_db()
+        self.assertEqual(role.role, 'admin')
+        self.assertEqual(self.space.spaceroles.count(), self.limit)
+
+    def test_model_allows_re_adding_existing_member_in_full_space(self):
+        self._add_members(self.limit)
+        member = self.space.spaceroles.exclude(member=self.admin).first().member
+        SpaceRole.objects.create(member=member, space=self.space, role='admin')
+        self.assertEqual(self.space.spaceroles.count(), self.limit)
+        self.assertEqual(SpaceRole.objects.get(member=member, space=self.space).role, 'admin')
+
+    def test_removing_a_member_frees_a_seat(self):
+        self._add_members(self.limit)
+        self.space.spaceroles.exclude(member=self.admin).first().delete()
+        newcomer = make_user('newcomer', 'newcomer@test.com')
+        SpaceRole.objects.create(member=newcomer, space=self.space, role='member')
+        self.assertEqual(self.space.spaceroles.count(), self.limit)
+
+    def test_expired_and_accepted_invites_do_not_hold_a_seat(self):
+        self._add_members(self.limit - 1)
+        self._pending('expired@test.com', expires_at=timezone.now() - timedelta(hours=1))
+        self._pending('accepted@test.com', accepted=True)
+        self.assertFalse(self.space.is_full(include_pending_invites=True))
+
+    # existing user path
+
+    def test_api_rejects_adding_existing_user_to_full_space(self):
+        self._add_members(self.limit)
+        make_user('late_user', 'late_user@test.com')
+        resp = self.client.post(self.url, {'username_email': 'late_user', 'role': 'member', 'space': self.space.id})
+        self._assert_limit_error(resp)
+        self.assertEqual(self.space.spaceroles.count(), self.limit)
+
+    def test_api_adds_existing_user_to_the_last_free_seat(self):
+        self._add_members(self.limit - 1)
+        make_user('last_seat', 'last_seat@test.com')
+        resp = self.client.post(self.url, {'username_email': 'last_seat', 'role': 'member', 'space': self.space.id})
+        self.assertEqual(resp.status_code, 201)
+        self.assertEqual(self.space.spaceroles.count(), self.limit)
+
+    def test_api_pending_invites_hold_seats_against_adding_existing_users(self):
+        self._add_members(self.limit - 1)
+        self._pending('someone@test.com')
+        make_user('blocked_user', 'blocked_user@test.com')
+        resp = self.client.post(self.url, {'username_email': 'blocked_user', 'role': 'member', 'space': self.space.id})
+        self._assert_limit_error(resp)
+
+    def test_api_expired_pending_invite_does_not_block_adding_existing_user(self):
+        self._add_members(self.limit - 1)
+        self._pending('expired@test.com', expires_at=timezone.now() - timedelta(hours=1))
+        make_user('free_user', 'free_user@test.com')
+        resp = self.client.post(self.url, {'username_email': 'free_user', 'role': 'member', 'space': self.space.id})
+        self.assertEqual(resp.status_code, 201)
+
+    def test_api_adding_user_who_has_their_own_pending_invite_uses_that_seat(self):
+        self._add_members(self.limit - 1)
+        make_user('has_invite', 'has_invite@test.com')
+        self._pending('has_invite@test.com')
+        resp = self.client.post(self.url, {'username_email': 'has_invite', 'role': 'member', 'space': self.space.id})
+        self.assertEqual(resp.status_code, 201)
+
+    def test_api_changing_role_of_existing_member_in_full_space_is_allowed(self):
+        self._add_members(self.limit)
+        member = self.space.spaceroles.exclude(member=self.admin).first().member
+        resp = self.client.post(self.url, {'username_email': member.username, 'role': 'admin', 'space': self.space.id})
+        self.assertEqual(resp.status_code, 201)
+        self.assertEqual(SpaceRole.objects.get(member=member, space=self.space).role, 'admin')
+
+    # new email path
+
+    @patch('Models.spaces.api.api.send_space_invite_email')
+    def test_api_rejects_new_email_invite_when_members_fill_the_space(self, mock_send):
+        self._add_members(self.limit)
+        resp = self.client.post(self.url, {'username_email': 'new@example.com', 'role': 'member', 'space': self.space.id})
+        self._assert_limit_error(resp)
+        self.assertFalse(PendingInvite.objects.filter(email='new@example.com').exists())
+        mock_send.assert_not_called()
+
+    @patch('Models.spaces.api.api.send_space_invite_email')
+    def test_api_pending_invites_count_against_new_email_invites(self, mock_send):
+        self._add_members(self.limit - 2)
+        self._pending('first@example.com')
+        resp_ok = self.client.post(self.url, {'username_email': 'second@example.com', 'role': 'member', 'space': self.space.id})
+        resp_full = self.client.post(self.url, {'username_email': 'third@example.com', 'role': 'member', 'space': self.space.id})
+        self.assertEqual(resp_ok.status_code, 200)
+        self._assert_limit_error(resp_full)
+        self.assertEqual(mock_send.call_count, 1)
+
+    @patch('Models.spaces.api.api.send_space_invite_email')
+    def test_api_reinviting_same_email_at_the_limit_is_allowed(self, mock_send):
+        self._add_members(self.limit - 1)
+        old = self._pending('again@example.com')
+        resp = self.client.post(self.url, {'username_email': 'again@example.com', 'role': 'member', 'space': self.space.id})
+        self.assertEqual(resp.status_code, 200)
+        invites = PendingInvite.objects.filter(email='again@example.com', space=self.space)
+        self.assertEqual(invites.count(), 1)
+        self.assertNotEqual(invites.first().token, old.token)
+
+    @patch('Models.spaces.api.api.send_space_invite_email')
+    def test_api_rejected_reinvite_keeps_the_old_invite(self, mock_send):
+        self._add_members(self.limit)  # already full, e.g. members joined by other means
+        old = self._pending('keepme@example.com')
+        resp = self.client.post(self.url, {'username_email': 'keepme@example.com', 'role': 'member', 'space': self.space.id})
+        self._assert_limit_error(resp)
+        self.assertTrue(PendingInvite.objects.filter(pk=old.pk).exists())
+        mock_send.assert_not_called()
+
+    # accepting invites
+
+    def test_accept_works_with_the_seat_the_invite_was_holding(self):
+        self._add_members(self.limit - 1)
+        invite = self._pending('joiner@test.com')
+        joiner = make_user('joiner', 'joiner@test.com')
+        self.client.force_authenticate(user=joiner)
+        resp = self.client.post(reverse('invite-accept'), {'token': str(invite.token)})
+        self.assertEqual(resp.status_code, 201)
+        self.assertEqual(self.space.spaceroles.count(), self.limit)
+
+    def test_accept_is_rejected_when_the_space_filled_up_in_the_meantime(self):
+        self._add_members(self.limit - 1)
+        invite = self._pending('joiner@test.com')
+        self._add_members(self.limit)  # another path took the seat after the invite was sent
+        joiner = make_user('joiner', 'joiner@test.com')
+        self.client.force_authenticate(user=joiner)
+        resp = self.client.post(reverse('invite-accept'), {'token': str(invite.token)})
+        self._assert_limit_error(resp)
+        invite.refresh_from_db()
+        self.assertFalse(invite.accepted)
+        self.assertFalse(SpaceRole.objects.filter(member=joiner, space=self.space).exists())
+
+    # read serializers
+
+    def test_space_detail_exposes_members_limit(self):
+        resp = self.client.get(reverse('spaces-detail', args=[self.space.id]))
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp.data['members_limit'], self.limit)
+
+    def test_space_list_exposes_members_limit(self):
+        resp = self.client.get(reverse('spaces'))
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp.data['results'][0]['members_limit'], self.limit)
+
+
+# ─── Listing and revoking pending invites ────────────────────────────────────
+
+class PendingInviteManagementTests(TestCase):
+    def setUp(self):
+        self.client = APIClient()
+        self.admin = make_user('inv_admin', 'inv_admin@test.com')
+        self.space = make_space(self.admin)
+        self.member = make_user('inv_member', 'inv_member@test.com')
+        SpaceRole.objects.create(member=self.member, space=self.space, role='member')
+        self.other_member = make_user('inv_member2', 'inv_member2@test.com')
+        SpaceRole.objects.create(member=self.other_member, space=self.space, role='member')
+        self.outsider = make_user('inv_outsider', 'inv_outsider@test.com')
+
+    def _invite(self, email, invited_by=None, space=None, **extra):
+        return PendingInvite.objects.create(
+            email=email, space=space or self.space, invited_by=invited_by or self.admin, **extra
+        )
+
+    def _list_url(self, space=None):
+        return reverse('space-invites-list', args=[(space or self.space).id])
+
+    def _revoke_url(self, invite, space=None):
+        return reverse('space-invite-revoke', args=[(space or self.space).id, invite.id])
+
+    # listing
+
+    def test_list_returns_only_valid_pending_invites_of_the_space(self):
+        valid = self._invite('valid@test.com')
+        self._invite('expired@test.com', expires_at=timezone.now() - timedelta(hours=1))
+        self._invite('accepted@test.com', accepted=True)
+        other_space = make_space(self.outsider, name='Other Space')
+        self._invite('elsewhere@test.com', invited_by=self.outsider, space=other_space)
+
+        self.client.force_authenticate(user=self.member)
+        resp = self.client.get(self._list_url())
+
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual([i['id'] for i in resp.data['results']], [valid.id])
+
+    def test_list_never_exposes_the_token(self):
+        invite = self._invite('valid@test.com')
+        self.client.force_authenticate(user=self.member)
+        resp = self.client.get(self._list_url())
+        item = resp.data['results'][0]
+        self.assertNotIn('token', item)
+        self.assertNotIn(str(invite.token), str(resp.data))
+        self.assertEqual(item['email'], 'valid@test.com')
+        self.assertEqual(item['invited_by_username'], 'inv_admin')
+
+    def test_list_works_when_inviter_account_was_deleted(self):
+        invite = self._invite('orphan@test.com')
+        PendingInvite.objects.filter(pk=invite.pk).update(invited_by=None)
+        self.client.force_authenticate(user=self.member)
+        resp = self.client.get(self._list_url())
+        self.assertEqual(resp.status_code, 200)
+        self.assertIsNone(resp.data['results'][0]['invited_by_username'])
+
+    def test_list_is_404_for_non_members(self):
+        self.client.force_authenticate(user=self.outsider)
+        self.assertEqual(self.client.get(self._list_url()).status_code, 404)
+
+    def test_can_revoke_flag_depends_on_admin_or_own_invite(self):
+        own = self._invite('own@test.com', invited_by=self.member)
+        theirs = self._invite('theirs@test.com', invited_by=self.admin)
+
+        self.client.force_authenticate(user=self.member)
+        flags = {i['id']: i['can_revoke'] for i in self.client.get(self._list_url()).data['results']}
+        self.assertEqual(flags, {own.id: True, theirs.id: False})
+
+        self.client.force_authenticate(user=self.admin)
+        flags = {i['id']: i['can_revoke'] for i in self.client.get(self._list_url()).data['results']}
+        self.assertEqual(flags, {own.id: True, theirs.id: True})
+
+    # revoking
+
+    def test_admin_can_revoke_any_pending_invite(self):
+        invite = self._invite('theirs@test.com', invited_by=self.member)
+        self.client.force_authenticate(user=self.admin)
+        resp = self.client.delete(self._revoke_url(invite))
+        self.assertEqual(resp.status_code, 204)
+        self.assertFalse(PendingInvite.objects.filter(pk=invite.pk).exists())
+
+    def test_member_can_revoke_their_own_invite(self):
+        invite = self._invite('mine@test.com', invited_by=self.member)
+        self.client.force_authenticate(user=self.member)
+        resp = self.client.delete(self._revoke_url(invite))
+        self.assertEqual(resp.status_code, 204)
+        self.assertFalse(PendingInvite.objects.filter(pk=invite.pk).exists())
+
+    def test_member_cannot_revoke_someone_elses_invite(self):
+        invite = self._invite('theirs@test.com', invited_by=self.admin)
+        self.client.force_authenticate(user=self.other_member)
+        resp = self.client.delete(self._revoke_url(invite))
+        self.assertEqual(resp.status_code, 403)
+        self.assertTrue(PendingInvite.objects.filter(pk=invite.pk).exists())
+
+    def test_non_member_gets_404_and_invite_survives(self):
+        invite = self._invite('theirs@test.com')
+        self.client.force_authenticate(user=self.outsider)
+        resp = self.client.delete(self._revoke_url(invite))
+        self.assertEqual(resp.status_code, 404)
+        self.assertTrue(PendingInvite.objects.filter(pk=invite.pk).exists())
+
+    def test_accepted_invites_cannot_be_revoked(self):
+        invite = self._invite('done@test.com', accepted=True)
+        self.client.force_authenticate(user=self.admin)
+        resp = self.client.delete(self._revoke_url(invite))
+        self.assertEqual(resp.status_code, 404)
+        self.assertTrue(PendingInvite.objects.filter(pk=invite.pk).exists())
+
+    def test_expired_unaccepted_invite_can_be_revoked(self):
+        invite = self._invite('old@test.com', expires_at=timezone.now() - timedelta(hours=1))
+        self.client.force_authenticate(user=self.admin)
+        self.assertEqual(self.client.delete(self._revoke_url(invite)).status_code, 204)
+
+    def test_invite_of_another_space_cannot_be_revoked_through_this_space(self):
+        other_space = make_space(self.outsider, name='Other Space')
+        invite = self._invite('elsewhere@test.com', invited_by=self.outsider, space=other_space)
+        self.client.force_authenticate(user=self.admin)
+        resp = self.client.delete(self._revoke_url(invite))  # url points at self.space
+        self.assertEqual(resp.status_code, 404)
+        self.assertTrue(PendingInvite.objects.filter(pk=invite.pk).exists())
+
+    def test_revoked_invite_link_stops_working(self):
+        invite = self._invite('gone@test.com')
+        token = str(invite.token)
+        self.client.force_authenticate(user=self.admin)
+        self.client.delete(self._revoke_url(invite))
+
+        joiner = make_user('gone_joiner', 'gone@test.com')
+        self.client.force_authenticate(user=joiner)
+        self.assertEqual(self.client.post(reverse('invite-accept'), {'token': token}).status_code, 404)
+        self.assertEqual(self.client.get(reverse('invite-details'), {'token': token}).status_code, 404)
+        self.assertFalse(SpaceRole.objects.filter(member=joiner, space=self.space).exists())
+
+    def test_revoking_frees_a_seat_in_a_full_space(self):
+        # members: admin, member, other_member -> fill up to the limit with pending invites
+        invites = [
+            self._invite(f'p{i}@test.com')
+            for i in range(self.space.member_limit - self.space.spaceroles.count())
+        ]
+        self.assertTrue(self.space.is_full(include_pending_invites=True))
+        self.client.force_authenticate(user=self.admin)
+        with patch('Models.spaces.api.api.send_space_invite_email'):
+            blocked = self.client.post(reverse('spacerole-invite'), {'username_email': 'late@example.com', 'role': 'member', 'space': self.space.id})
+            self.assertEqual(blocked.status_code, 400)
+            self.assertEqual(self.client.delete(self._revoke_url(invites[0])).status_code, 204)
+            allowed = self.client.post(reverse('spacerole-invite'), {'username_email': 'late@example.com', 'role': 'member', 'space': self.space.id})
+            self.assertEqual(allowed.status_code, 200)
+
+
+# ─── Concurrency (needs a DB with real row locks, i.e. Postgres) ─────────────
+
+@skipUnlessDBFeature('has_select_for_update')
+class SpaceMemberLimitConcurrencyTests(TransactionTestCase):
+    def test_simultaneous_additions_cannot_exceed_the_limit(self):
+        admin = make_user('race_admin', 'race_admin@test.com')
+        space = make_space(admin)
+        for i in range(MAX_MEMBERS_PER_SPACE_FREE_TIER - 2):  # leaves exactly one free seat
+            SpaceRole.objects.create(member=make_user(f'race_fill{i}', f'race_fill{i}@test.com'), space=space, role='member')
+        racers = [make_user(f'racer{i}', f'racer{i}@test.com') for i in range(4)]
+
+        barrier = Barrier(len(racers))
+        outcomes = []
+
+        def add_member(user):
+            try:
+                barrier.wait()
+                SpaceRole.objects.create(member=user, space=space, role='member')
+                outcomes.append('added')
+            except ValidationError as error:
+                outcomes.append('rejected' if is_member_limit_error(error) else f'other: {error}')
+            finally:
+                connection.close()
+
+        threads = [Thread(target=add_member, args=(user,)) for user in racers]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+
+        self.assertEqual(sorted(outcomes), ['added', 'rejected', 'rejected', 'rejected'])
+        self.assertEqual(space.spaceroles.count(), MAX_MEMBERS_PER_SPACE_FREE_TIER)
+
+
+# ─── Invite rate limit ───────────────────────────────────────────────────────
+
+class InviteRateLimitTests(TestCase):
+    def test_exceeding_the_invite_rate_limit_returns_a_structured_429(self):
+        admin = make_user('rate_admin', 'rate_admin@test.com')
+        space = make_space(admin)
+        client = APIClient()
+        client.force_authenticate(user=admin)
+        url = reverse('spacerole-invite')
+        payload = {'username_email': 'nobody_here', 'role': 'member', 'space': space.id}
+
+        for _ in range(10):
+            self.assertEqual(client.post(url, payload).status_code, 400)  # unknown user, still counts
+
+        resp = client.post(url, payload)
+        self.assertEqual(resp.status_code, 429)
+        self.assertEqual(resp.data['error']['code'], 'RATE_LIMIT_EXCEEDED')
+        self.assertEqual(resp.data['error']['meta']['limit'], 10)

@@ -1,9 +1,9 @@
-from unittest.mock import patch
+﻿from unittest.mock import patch
 
 from django.conf import settings
 from django.test import RequestFactory, TestCase, override_settings
 from firebase_admin.auth import InvalidIdTokenError
-from rest_framework.exceptions import AuthenticationFailed
+from rest_framework.exceptions import AuthenticationFailed, PermissionDenied
 
 from Models.users.models import User
 from firebase.authentication import FirebaseAuthentication
@@ -155,3 +155,71 @@ class TokenVerificationTests(TestCase):
 
         self.assertEqual(str(ctx.exception.detail), "Invalid Firebase token.")
         self.assertIn("Token used too early", logs.output[0])
+
+
+class GuestWithoutProfileAuthenticationTests(TestCase):
+    """
+    A Firebase account with no Django user (a guest who has not chosen a username) must NOT get a row
+    just by making requests. Rows are created when a username is chosen, so abandoned sessions
+    (closed app, "log in" instead, sign out, deleted account...) leave nothing behind.
+    """
+
+    VERIFY = "firebase.authentication.firebase_auth.verify_id_token"
+
+    class ClosedView:
+        pass
+
+    class OpenView:
+        allow_provisional_user = True
+
+    def _authenticate(self, token, view):
+        request = RequestFactory().get("/", HTTP_AUTHORIZATION="Bearer some-token")
+        request.parser_context = {"view": view}
+        with patch(self.VERIFY, return_value=token):
+            return FirebaseAuthentication().authenticate(request)
+
+    def test_guest_on_a_normal_view_is_refused_with_username_required_and_nothing_is_created(self):
+        token = make_decoded_token("uid_guest", "anonymous")
+
+        with self.assertRaises(PermissionDenied) as ctx:
+            self._authenticate(token, self.ClosedView())
+
+        self.assertEqual(ctx.exception.detail["error"]["code"], "USERNAME_REQUIRED")
+        self.assertEqual(User.objects.count(), 0)
+
+    def test_guest_on_an_opted_in_view_gets_an_unsaved_provisional_user(self):
+        token = make_decoded_token("uid_guest", "anonymous")
+
+        user, auth = self._authenticate(token, self.OpenView())
+
+        self.assertTrue(user.profile_pending)
+        self.assertIsNone(user.pk)
+        self.assertEqual(user.firebase_uid, "uid_guest")
+        self.assertTrue(user.is_anonymous_firebase_user)
+        self.assertEqual(auth, token)
+        self.assertEqual(User.objects.count(), 0)
+
+    def test_registered_firebase_account_without_a_row_carries_its_email(self):
+        token = make_decoded_token("uid_registered", "password", email="reg@test.com")
+
+        user, _ = self._authenticate(token, self.OpenView())
+
+        self.assertTrue(user.profile_pending)
+        self.assertFalse(user.is_anonymous_firebase_user)
+        self.assertEqual(user.email, "reg@test.com")
+        self.assertEqual(User.objects.count(), 0)
+
+    def test_existing_users_authenticate_on_any_view(self):
+        existing = User.objects.create(username="someone", email="s@test.com", firebase_uid="uid_known")
+        token = make_decoded_token("uid_known", "password", email="s@test.com")
+
+        user, _ = self._authenticate(token, self.ClosedView())
+
+        self.assertEqual(user.pk, existing.pk)
+        self.assertFalse(user.profile_pending)
+
+    def test_legacy_placeholder_users_still_authenticate(self):
+        legacy = User.objects.create(username="fb_legacyuid", email="uid_legacy@anonymous.firebase",
+                                     firebase_uid="uid_legacy", is_anonymous_firebase_user=True)
+        user, _ = self._authenticate(make_decoded_token("uid_legacy", "anonymous"), self.ClosedView())
+        self.assertEqual(user.pk, legacy.pk)
