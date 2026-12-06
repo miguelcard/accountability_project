@@ -228,6 +228,14 @@ CACHES = {
 }
 
 # ──────────────────────────────────────────────────────────────
+# Firebase
+# ──────────────────────────────────────────────────────────────
+# Clock difference tolerated when checking a Firebase ID token's iat/exp. A token is valid from the second
+# it is issued, so with no tolerance a server clock even 1s behind Google's rejects fresh tokens
+# ("Token used too early"). firebase-admin accepts 0-60.
+FIREBASE_TOKEN_CLOCK_SKEW_SECONDS = int(os.environ.get('FIREBASE_TOKEN_CLOCK_SKEW_SECONDS', '30'))
+
+# ──────────────────────────────────────────────────────────────
 # Rate Limiting (django-ratelimit)
 # ──────────────────────────────────────────────────────────────
 # Use the default cache for rate limiting

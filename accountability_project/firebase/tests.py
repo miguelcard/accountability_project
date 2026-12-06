@@ -1,6 +1,9 @@
 from unittest.mock import patch
 
-from django.test import TestCase
+from django.conf import settings
+from django.test import RequestFactory, TestCase, override_settings
+from firebase_admin.auth import InvalidIdTokenError
+from rest_framework.exceptions import AuthenticationFailed
 
 from Models.users.models import User
 from firebase.authentication import FirebaseAuthentication
@@ -114,3 +117,41 @@ class GetOrCreateUserTests(TestCase):
 
         self.assertEqual(result.pk, existing.pk)
         self.assertEqual(User.objects.filter(firebase_uid="uid_race").count(), 1)
+
+
+class TokenVerificationTests(TestCase):
+    """
+    Regression test for "Invalid Firebase token." on the first request after a fresh sign-in: a token is valid
+    from the second it is issued, so a server clock slightly behind Google's rejected it ("Token used too
+    early") until the token aged a few seconds. firebase-admin has no tolerance unless it is asked for one.
+    """
+
+    VERIFY = "firebase.authentication.firebase_auth.verify_id_token"
+
+    class OpenView:
+        allow_provisional_user = True
+
+    def _request(self):
+        request = RequestFactory().get("/", HTTP_AUTHORIZATION="Bearer some-token")
+        request.parser_context = {"view": self.OpenView()}
+        return request
+
+    @override_settings(FIREBASE_TOKEN_CLOCK_SKEW_SECONDS=17)
+    def test_verifies_with_the_configured_clock_skew_tolerance(self):
+        with patch(self.VERIFY, return_value=make_decoded_token("uid_skew", "anonymous")) as verify:
+            FirebaseAuthentication().authenticate(self._request())
+
+        verify.assert_called_once_with("some-token", clock_skew_seconds=17)
+
+    def test_default_clock_skew_tolerance_is_not_zero(self):
+        self.assertGreater(settings.FIREBASE_TOKEN_CLOCK_SKEW_SECONDS, 0)
+
+    def test_invalid_token_is_refused_and_the_real_reason_is_logged(self):
+        error = InvalidIdTokenError("Token used too early, 100 < 105.")
+
+        with patch(self.VERIFY, side_effect=error), self.assertLogs("firebase.authentication", "WARNING") as logs:
+            with self.assertRaises(AuthenticationFailed) as ctx:
+                FirebaseAuthentication().authenticate(self._request())
+
+        self.assertEqual(str(ctx.exception.detail), "Invalid Firebase token.")
+        self.assertIn("Token used too early", logs.output[0])

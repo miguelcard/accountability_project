@@ -50,12 +50,15 @@ class FirebaseAuthentication(BaseAuthentication):
 
         # ---------- verify the Firebase token ---------- #
         try:
-            decoded_token = firebase_auth.verify_id_token(id_token)
+            decoded_token = firebase_auth.verify_id_token(
+                id_token, clock_skew_seconds=settings.FIREBASE_TOKEN_CLOCK_SKEW_SECONDS
+            )
         except firebase_auth.ExpiredIdTokenError:
             raise exceptions.AuthenticationFailed("Firebase token has expired.")
         except firebase_auth.RevokedIdTokenError:
             raise exceptions.AuthenticationFailed("Firebase token has been revoked.")
-        except firebase_auth.InvalidIdTokenError:
+        except firebase_auth.InvalidIdTokenError as exc:
+            logger.warning("Invalid Firebase token: %s", exc)
             raise exceptions.AuthenticationFailed("Invalid Firebase token.")
         except Exception as exc:
             logger.exception("Unexpected error verifying Firebase token")
