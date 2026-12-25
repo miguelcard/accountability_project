@@ -1,5 +1,5 @@
 setuptools==84.2.1
-cffi==1.17.1
+cffi==2.1.1
 pycparser==2.22
 Django==5.2.20
 django-cors-headers==4.9.0
