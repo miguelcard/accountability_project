@@ -17,6 +17,10 @@ updates:
     directory: /accountability_project
     schedule:
       interval: weekly
+    ignore:
+      # Keep the Python version Django 5.2 is tested with (also used by CI); upgrade it by hand
+      - dependency-name: python
+        update-types: ["version-update:semver-major", "version-update:semver-minor"]
 
   - package-ecosystem: github-actions
     directory: /
