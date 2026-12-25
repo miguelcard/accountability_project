@@ -36,7 +36,7 @@ jobs:
       PASSWORD: postgres
       HOST: localhost
       PORT: "5432"
-      GOOGLE_APPLICATION_CREDENTIALS: ${{ runner.temp }}/fake-service-account.json
+      GOOGLE_APPLICATION_CREDENTIALS: /tmp/fake-service-account.json
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
