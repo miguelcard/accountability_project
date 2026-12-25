@@ -2,18 +2,18 @@ setuptools==84.2.1
 cffi==1.17.1
 pycparser==2.22
 Django==5.2.20
-django-cors-headers==4.7.0
-django-simple-history==3.8.0
+django-cors-headers==4.9.0
+django-simple-history==3.13.0
 djangorestframework==3.18.3
-psycopg==3.2.6
+psycopg==3.3.10
 django-model-utils==4.5.1
 django.filter==25.1
-firebase-admin==7.2.0
+firebase-admin==7.8.0
 django-ratelimit==4.1.0
-resend==2.0.0
+resend==2.60.0
 
 # libraries for API documentation (just development)
-pyyaml==6.0.2
-drf-spectacular==0.28.0
+pyyaml==6.0.5
+drf-spectacular==0.30.0
 # other development libs
 autopep8==2.3.2
