@@ -3,7 +3,7 @@ from django.db import models, transaction
 from django.db.models import fields
 from rest_framework import serializers
 from Models.spaces.models import Space, SpaceRole, PendingInvite
-from Models.spaces.api.exceptions import SpaceMemberLimitReached
+from Models.spaces.api.exceptions import SpaceMemberAlreadyExists, SpaceMemberLimitReached
 from Models.habits.api.serializers import HabitTagSerializer
 from Models.habits.models import BaseHabit, RecurrentHabit
 from Models.habits.api.serializers import GoalSerializerToRead, RecurrentHabitSerializerToRead
@@ -147,19 +147,21 @@ class SpaceRoleSerializer(serializers.ModelSerializer):
     
     def create(self, validated_data):
         user = self.extract_user_from_username_or_email(validated_data)
-        self.check_number_of_spaces_where_user_belongs_orelse_thow_validation_error(user)
 
-        # Locking the space row serializes concurrent additions so the seat count below cannot go stale
+        # Locking the space row serializes concurrent additions so the membership check and
+        # seat count below cannot go stale.
         with transaction.atomic():
             space = Space.objects.select_for_update().get(pk=validated_data['space'].pk)
+            # Adding an existing member must never overwrite their role. Role changes happen only
+            # through the admin-only SpaceRoleEditApiView endpoint.
+            if space.spaceroles.filter(member=user).exists():
+                raise SpaceMemberAlreadyExists()
+            self.check_number_of_spaces_where_user_belongs_orelse_thow_validation_error(user)
             self.check_space_has_room_for_user_orelse_throw_validation_error(space, user)
             space_role = SpaceRole.objects.create(member=user, **validated_data)  # Create SpaceRole with user instance
         return space_role
 
     def check_space_has_room_for_user_orelse_throw_validation_error(self, space, user):
-        # Someone who is already a member only gets their role changed, it does not take another seat
-        if space.spaceroles.filter(member=user).exists():
-            return
         # Seats held by valid pending invites count too, except the invite sent to this same user's email
         # (they already have an account, adding them directly replaces that invite)
         if space.is_full(include_pending_invites=True, exclude_invite_email=user.email):

@@ -563,9 +563,12 @@ class SpaceAddedPushTests(TestCase):
         mock_notify.assert_not_called()
 
     @patch('Models.spaces.api.api.notify_user')
-    def test_no_push_for_self_action(self, mock_notify):
+    def test_self_add_is_rejected_without_push_and_keeps_admin_role(self, mock_notify):
         with self.captureOnCommitCallbacks(execute=True):
-            self.client.post(self.url, {'username_email': 'admin2', 'role': 'admin', 'space': self.space.id})
+            resp = self.client.post(self.url, {'username_email': 'admin2', 'role': 'member', 'space': self.space.id})
+        self.assertEqual(resp.status_code, 400)
+        self.assertEqual(resp.data['error']['code'], 'ALREADY_SPACE_MEMBER')
+        self.assertEqual(SpaceRole.objects.get(member=self.admin, space=self.space).role, 'admin')
         mock_notify.assert_not_called()
 
     @patch('Models.spaces.api.api.notify_user')
@@ -654,12 +657,15 @@ class SpaceMemberLimitTests(TestCase):
         self.assertEqual(role.role, 'admin')
         self.assertEqual(self.space.spaceroles.count(), self.limit)
 
-    def test_model_allows_re_adding_existing_member_in_full_space(self):
+    def test_model_rejects_re_adding_existing_member_in_full_space(self):
         self._add_members(self.limit)
-        member = self.space.spaceroles.exclude(member=self.admin).first().member
-        SpaceRole.objects.create(member=member, space=self.space, role='admin')
+        role = self.space.spaceroles.exclude(member=self.admin).first()
+        original_role = role.role
+        with self.assertRaises(ValidationError):
+            SpaceRole.objects.create(member=role.member, space=self.space, role='admin')
         self.assertEqual(self.space.spaceroles.count(), self.limit)
-        self.assertEqual(SpaceRole.objects.get(member=member, space=self.space).role, 'admin')
+        role.refresh_from_db()
+        self.assertEqual(role.role, original_role)
 
     def test_removing_a_member_frees_a_seat(self):
         self._add_members(self.limit)
@@ -711,12 +717,15 @@ class SpaceMemberLimitTests(TestCase):
         resp = self.client.post(self.url, {'username_email': 'has_invite', 'role': 'member', 'space': self.space.id})
         self.assertEqual(resp.status_code, 201)
 
-    def test_api_changing_role_of_existing_member_in_full_space_is_allowed(self):
+    def test_api_rejects_re_adding_existing_member_in_full_space(self):
         self._add_members(self.limit)
-        member = self.space.spaceroles.exclude(member=self.admin).first().member
+        role = self.space.spaceroles.exclude(member=self.admin).first()
+        member = role.member
+        original_role = role.role
         resp = self.client.post(self.url, {'username_email': member.username, 'role': 'admin', 'space': self.space.id})
-        self.assertEqual(resp.status_code, 201)
-        self.assertEqual(SpaceRole.objects.get(member=member, space=self.space).role, 'admin')
+        self.assertEqual(resp.status_code, 400)
+        self.assertEqual(resp.data['error']['code'], 'ALREADY_SPACE_MEMBER')
+        self.assertEqual(SpaceRole.objects.get(member=member, space=self.space).role, original_role)
 
     # new email path
 
@@ -791,6 +800,74 @@ class SpaceMemberLimitTests(TestCase):
         resp = self.client.get(reverse('spaces'))
         self.assertEqual(resp.status_code, 200)
         self.assertEqual(resp.data['results'][0]['members_limit'], self.limit)
+
+
+class ExistingSpaceMemberInviteTests(TestCase):
+    """Re-adding an existing member must never change their role."""
+
+    def setUp(self):
+        self.client = APIClient()
+        self.admin = make_user('existing_admin', 'existing_admin@test.com')
+        self.space = make_space(self.admin)
+        self.member = make_user('existing_member', 'existing_member@test.com')
+        self.member_role = SpaceRole.objects.create(member=self.member, space=self.space, role='member')
+        self.url = reverse('spacerole-invite')
+
+    def test_admin_re_adding_self_keeps_admin_role(self):
+        self.client.force_authenticate(user=self.admin)
+        resp = self.client.post(self.url, {
+            'username_email': self.admin.username,
+            'role': 'member',
+            'space': self.space.id,
+        })
+        self.assertEqual(resp.status_code, 400)
+        self.assertEqual(resp.data['error']['code'], 'ALREADY_SPACE_MEMBER')
+        self.assertEqual(SpaceRole.objects.get(member=self.admin, space=self.space).role, 'admin')
+        self.assertEqual(self.space.spaceroles.count(), 2)
+
+    def test_re_adding_existing_admin_with_member_role_keeps_admin_role(self):
+        self.member_role.role = 'admin'
+        self.member_role.save()
+        self.client.force_authenticate(user=self.admin)
+        resp = self.client.post(self.url, {
+            'username_email': self.member.username,
+            'role': 'member',
+            'space': self.space.id,
+        })
+        self.assertEqual(resp.status_code, 400)
+        self.assertEqual(resp.data['error']['code'], 'ALREADY_SPACE_MEMBER')
+        self.member_role.refresh_from_db()
+        self.assertEqual(self.member_role.role, 'admin')
+
+    def test_regular_member_cannot_demote_admin_through_invite_endpoint(self):
+        self.client.force_authenticate(user=self.member)
+        resp = self.client.post(self.url, {
+            'username_email': self.admin.username,
+            'role': 'member',
+            'space': self.space.id,
+        })
+        self.assertEqual(resp.status_code, 400)
+        self.assertEqual(resp.data['error']['code'], 'ALREADY_SPACE_MEMBER')
+        self.assertEqual(SpaceRole.objects.get(member=self.admin, space=self.space).role, 'admin')
+
+    def test_admin_can_still_promote_and_demote_via_manage_endpoint(self):
+        self.client.force_authenticate(user=self.admin)
+        url = reverse('spacerole-edit', args=[self.member_role.id])
+        resp = self.client.patch(url, {'role': 'admin'}, format='json')
+        self.assertEqual(resp.status_code, 200)
+        self.member_role.refresh_from_db()
+        self.assertEqual(self.member_role.role, 'admin')
+
+        resp = self.client.patch(url, {'role': 'member'}, format='json')
+        self.assertEqual(resp.status_code, 200)
+        self.member_role.refresh_from_db()
+        self.assertEqual(self.member_role.role, 'member')
+
+    def test_model_rejects_creating_duplicate_space_role(self):
+        with self.assertRaises(ValidationError):
+            SpaceRole.objects.create(member=self.member, space=self.space, role='admin')
+        self.member_role.refresh_from_db()
+        self.assertEqual(self.member_role.role, 'member')
 
 
 # ─── Listing and revoking pending invites ────────────────────────────────────

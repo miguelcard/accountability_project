@@ -138,6 +138,14 @@ class SpaceRole(models.Model):
     def clean(self):
         # Only enforce on *new* records (i.e. no self.pk / self.id yet)
         if not self.pk:
+            # 0) a user can only have one role in a space; never overwrite an existing role
+            if self.space_id and self.member_id and SpaceRole.objects.filter(
+                space_id=self.space_id, member_id=self.member_id
+            ).exists():
+                raise ValidationError({
+                    'error': 'This user is already a member of this space.'
+                })
+
             # 1) spaces where the user is the creator:
             created_spaces_count = Space.objects.filter(creator=self.member).count()
 
@@ -163,19 +171,17 @@ class SpaceRole(models.Model):
                 logger.info(f'Space {self.space_id} already has the maximum of "{self.space.member_limit}" members, validation error is thrown')
                 raise member_limit_validation_error(self.space.member_limit)
 
-    #  User can have only one "SpaceRole" in each space so any previous one is overwriten if it exists
+    # A user can have only one "SpaceRole" in each space. Updating an existing role must update
+    # it in place; creating a second role for the same (member, space) pair is rejected instead
+    # of overwriting the existing role.
     def save(self, *args, **kwargs):
-        # Atomic so a failed validation also restores the role deleted below, and the space row is locked
+        # Atomic so a failed validation leaves nothing half-done, and the space row is locked
         # so two simultaneous additions cannot both pass the member limit check.
         with transaction.atomic():
             if self.space_id:
                 Space.objects.select_for_update().get(pk=self.space_id)
 
-            roles_between_user_space = SpaceRole.objects.filter(member=self.member, space=self.space)
-            if roles_between_user_space.exists():
-                roles_between_user_space.delete()
-
-            # full_clean() will call clean() and also check any other model‑level validators
+            # full_clean() will call clean() and validate the unique (member, space) constraint
             self.full_clean()
             super(SpaceRole, self).save(*args, **kwargs)
 
@@ -184,6 +190,9 @@ class SpaceRole(models.Model):
         verbose_name_plural = 'Space Roles'
         ordering = ['role']
         db_table = 'space_role'
+        constraints = [
+            models.UniqueConstraint(fields=['member', 'space'], name='unique_spacerole_member_space'),
+        ]
 
 
 PENDING_INVITE_EXPIRY_DAYS = 7
