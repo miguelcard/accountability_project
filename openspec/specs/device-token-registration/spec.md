@@ -1,7 +1,7 @@
 ﻿# device-token-registration Specification
 
 ## Purpose
-TBD - created by archiving change push-notifications. Update Purpose after archive.
+Let users register and remove the FCM device tokens that push notifications are sent to.
 ## Requirements
 ### Requirement: Register a device token
 The system SHALL allow an authenticated user to register an FCM device token via `POST /v1/devices/` with `token` and `platform` (`android` or `ios`).

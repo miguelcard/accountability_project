@@ -1,0 +1,19 @@
+{
+  "mcpServers": {
+    "django-docs": {
+      "type": "http",
+      "url": "https://gitmcp.io/django/django"
+    },
+    "firebase": {
+      "type": "stdio",
+      "command": "npx",
+      "args": [
+        "-y",
+        "firebase-tools@latest",
+        "mcp",
+        "--only",
+        "auth"
+      ]
+    }
+  }
+}

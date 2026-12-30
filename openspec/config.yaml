@@ -1,20 +1,14 @@
 schema: spec-driven
 
-# Project context (optional)
-# This is shown to AI when creating artifacts.
-# Add your tech stack, conventions, style guides, domain knowledge, etc.
-# Example:
-#   context: |
-#     Tech stack: TypeScript, React, Node.js
-#     We use conventional commits
-#     Domain: e-commerce platform
+context: |
+  Backend of a habit-accountability app. Read AGENTS.md in this repo for conventions and commands.
+  Django 5.2 + DRF, Postgres 17, Python 3.12, Firebase Auth and FCM, Resend email. Runs in Docker Compose.
+  Guests have no Django user until they choose a username.
+  The client is a separate repo (acc-frontend-nextjs); response shapes and error codes are a contract with it.
 
-# Per-artifact rules (optional)
-# Add custom rules for specific artifacts.
-# Example:
-#   rules:
-#     proposal:
-#       - Keep proposals under 500 words
-#       - Always include a "Non-goals" section
-#     tasks:
-#       - Break tasks into chunks of max 2 hours
+rules:
+  design:
+    - State the permission rules and any migration or data backfill needed.
+    - List response or error-code changes the frontend must follow.
+  tasks:
+    - End with a task to run the system check, the migration check and the tests.

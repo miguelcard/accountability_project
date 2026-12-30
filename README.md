@@ -1,19 +1,18 @@
 # accountability_project
 
-# Follow:
-more info on how to use Docker Files: 
-https://app.clickup.com/2475352/docs/2bhar-988/2bhar-113
+Django REST API for the accountability app. Commands, layout and conventions are in [AGENTS.md](AGENTS.md).
 
+## Run it
 
-# Steps below unnecessary using docker files
-## install environment
-## python3 -m venv env || or windows python -m venv
+```bash
+docker compose up -d                                              # API on http://localhost:8000/api/
+docker compose exec web python manage.py migrate                  # apply migrations
+docker compose exec web python manage.py test --noinput           # tests
+```
 
-## activate environment
-### python3 env/bin/activate || deactivate for exit environment
+You need two local files that are not in git: `.env` (next to `docker-compose.yml`) and `accountability_project/firebase-service-account.json`. API docs: http://localhost:8000/docs/swagger/
 
-## install packages
-### pip3 install -r requirements.txt || or windows pip install -r
+More on the Docker setup: https://app.clickup.com/2475352/docs/2bhar-988/2bhar-113
 
 ## Guest users and usernames
 A guest only exists in Firebase until they choose a username: the backend creates their Django user at that moment (`PATCH /v1/user/` with a `username`, or accepting an invite with one) and never just because a token was seen. Until then every endpoint except reading the profile, choosing a username and the invite signup flow answers `403` with `error.code = "USERNAME_REQUIRED"`. Views opt in with `allow_provisional_user = True`.
