@@ -1,7 +1,7 @@
 # habit-config-history-api Specification
 
 ## Purpose
-TBD - created by archiving change historical-times-per-week-progress-streak. Update Purpose after archive.
+Expose each habit's configuration history and apply it to streaks and time-frame changes, so past periods are judged by the target in effect then.
 ## Requirements
 ### Requirement: config_history field in habit API response
 The habit API response (for all endpoints that return `RecurrentHabit` objects, including `/api/habits/`, `/api/spaces/<id>/`, and `/api/habits/<id>/`) SHALL include a `config_history` field on each habit object.

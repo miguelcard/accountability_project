@@ -1,7 +1,7 @@
 ﻿# push-notification-delivery Specification
 
 ## Purpose
-TBD - created by archiving change push-notifications. Update Purpose after archive.
+Deliver push notifications to a user's devices without affecting the request that triggered them.
 ## Requirements
 ### Requirement: Deliver push to all of a user's devices
 The system SHALL provide `notify_user(recipient, title, body, data)` that sends a push via FCM to every `DeviceToken` of the recipient.
