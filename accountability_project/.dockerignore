@@ -1,0 +1,10 @@
+# Nothing secret may end up in the image.
+**/firebase-service-account.json
+**/*-firebase-adminsdk-*.json
+**/.env
+**/.env.*
+
+**/__pycache__
+**/*.py[cod]
+**/.venv
+staticfiles/

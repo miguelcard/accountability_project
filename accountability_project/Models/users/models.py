@@ -73,6 +73,9 @@ class User(AbstractBaseUser, PermissionsMixin):
     birthdate = models.DateField(null=True, blank=True)
     gender = models.CharField(max_length=7, choices=GENDER_CHOICES, blank=True, null=True)
     about = models.CharField(max_length=280, blank=True, null=True)
+    # Which version of the Terms of Service the user accepted (the date it carries), and when
+    terms_version = models.DateField(null=True, blank=True)
+    terms_accepted_at = models.DateTimeField(null=True, blank=True)
     tags = models.ManyToManyField(Tag, blank=True)
     languages = models.ManyToManyField(Language, blank=True)
     created_at = models.DateTimeField(auto_now_add=True)
@@ -120,3 +123,31 @@ class User(AbstractBaseUser, PermissionsMixin):
         identifier = self.username or self.firebase_uid or self.email or 'no-id'
         return f'[{self.id}] {identifier} ({self.created_at})'
 
+
+class Block(models.Model):
+    """
+    ``blocker`` does not want to be reached by ``blocked``. While it stands, neither of them can add the other
+    to a space or find them in the username search. Spaces they already share are not affected.
+
+    Anything new that lets one user reach another has to check ``exists_between``.
+    """
+    blocker = models.ForeignKey(User, on_delete=models.CASCADE, related_name='blocks_made')
+    blocked = models.ForeignKey(User, on_delete=models.CASCADE, related_name='blocks_received')
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ['-created_at']
+        db_table = 'block'
+        constraints = [
+            models.UniqueConstraint(fields=['blocker', 'blocked'], name='block_once'),
+            models.CheckConstraint(condition=~models.Q(blocker=models.F('blocked')), name='block_not_self'),
+        ]
+
+    @classmethod
+    def exists_between(cls, first, second) -> bool:
+        return cls.objects.filter(
+            models.Q(blocker=first, blocked=second) | models.Q(blocker=second, blocked=first)
+        ).exists()
+
+    def __str__(self):
+        return f'User {self.blocker_id} blocked user {self.blocked_id}'

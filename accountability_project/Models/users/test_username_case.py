@@ -337,8 +337,9 @@ class AddMemberCaseInsensitiveTests(TestCase):
         self.assertEqual(resp.status_code, 400)
         self.assertIn('username_email', resp.data)
 
+    @patch('Models.spaces.api.api.email_is_confirmed', return_value=True)
     @patch('Models.spaces.api.api.send_space_invite_email')
-    def test_existing_email_in_any_case_adds_the_user_without_creating_an_invite(self, mock_send):
+    def test_existing_email_in_any_case_adds_the_user_without_creating_an_invite(self, mock_send, _confirmed):
         member = make_user('mixed', 'Mixed.Case@Test.com')
         for typed in ('mixed.case@test.com', 'MIXED.CASE@TEST.COM', 'Mixed.Case@Test.com'):
             with self.subTest(typed=typed):

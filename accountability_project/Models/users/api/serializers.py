@@ -2,7 +2,7 @@ import re
 
 from rest_framework import serializers
 from rest_framework.validators import UniqueValidator
-from Models.users.models import User, Tag, Language
+from Models.users.models import Block, User, Tag, Language
 from datetime import date
 
 USERNAME_PATTERN = re.compile(r'[a-z0-9_-]{3,20}')
@@ -36,6 +36,23 @@ def case_insensitive_username_validators():
     )]
 
 
+EDITABLE_PROFILE_FIELDS = ('username', 'name', 'avatar_seed', 'about', 'birthdate', 'gender')
+
+
+class ProfileFieldsOnlyMixin:
+    """
+    A user may only change their own profile. Everything else on the model (privileges, identity, accepted
+    terms) is set by the server, so every other field, including ones added later, is read-only.
+    """
+
+    def get_fields(self):
+        fields = super().get_fields()
+        for name, field in fields.items():
+            if name not in EDITABLE_PROFILE_FIELDS:
+                field.read_only = True
+        return fields
+
+
 class UsernameRulesMixin:
     """
     Usernames are case-insensitive and stored lowercase (see User.save), restricted to
@@ -62,7 +79,7 @@ class UsernameRulesMixin:
         return value
 
 
-class UserSerializer(UsernameRulesMixin, serializers.ModelSerializer, UserGetAgeSerializer):
+class UserSerializer(ProfileFieldsOnlyMixin, UsernameRulesMixin, serializers.ModelSerializer, UserGetAgeSerializer):
     age = serializers.SerializerMethodField(method_name='get_age')
     tags = TagSerializer(many=True, read_only=True)
     languages = LanguageSerializer(many=True, read_only=True)
@@ -97,7 +114,7 @@ class UserSerializer(UsernameRulesMixin, serializers.ModelSerializer, UserGetAge
         )
 
 
-class GetAuthenticatedUserSerializer(UsernameRulesMixin, serializers.ModelSerializer, UserGetAgeSerializer):
+class GetAuthenticatedUserSerializer(ProfileFieldsOnlyMixin, UsernameRulesMixin, serializers.ModelSerializer, UserGetAgeSerializer):
     tags = TagSerializer(many=True, read_only=True)
     languages = LanguageSerializer(many=True, read_only=True)
     age = serializers.SerializerMethodField(method_name='get_age')
@@ -119,6 +136,32 @@ class UsernameAndEmailSerializer(serializers.ModelSerializer):
         fields = ('id', 'username')
         
         
+TERMS_REQUIRED_MESSAGE = 'Accept the Terms of Service to continue.'
+
+
+class TermsAcceptanceSerializer(serializers.Serializer):
+    """The date of the Terms of Service the client showed the person, sent when they accept them."""
+    terms_version = serializers.DateField(
+        error_messages={'required': TERMS_REQUIRED_MESSAGE, 'null': TERMS_REQUIRED_MESSAGE, 'invalid': TERMS_REQUIRED_MESSAGE},
+    )
+
+
+class BlockUserSerializer(serializers.Serializer):
+    user_id = serializers.IntegerField(min_value=1, max_value=2**63 - 1)
+
+
+class BlockedUserSerializer(serializers.ModelSerializer):
+    """A block as shown to whoever made it: who is blocked."""
+    id = serializers.IntegerField(source='blocked.id', read_only=True)
+    username = serializers.CharField(source='blocked.username', read_only=True)
+    name = serializers.CharField(source='blocked.name', read_only=True, allow_null=True)
+    avatar_seed = serializers.CharField(source='blocked.avatar_seed', read_only=True, allow_null=True)
+
+    class Meta:
+        model = Block
+        fields = ('id', 'username', 'name', 'avatar_seed')
+
+
 class CheckEmailSerializer(serializers.Serializer):
     email = serializers.EmailField(required=False)
 

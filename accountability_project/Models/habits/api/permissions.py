@@ -55,15 +55,18 @@ class UserBelongsToHabitSpaces(BasePermission):
             return self.check_habit_serializer_has_space_where_user_belongs(habit_serializer, user_spaces)
 
 
+        # A habit can only be moved to a space where the user is a member too
+        if any(space not in user_spaces for space in habit_serializer.validated_data.get('spaces', [])):
+            return False
+
         # Getting the space-ids from the habit for methods like GET PUT PATCH
-        #  ... TODO if the user is trying to patch/put a space within the request? (if thats done somewhere else change the name of the error message)
         habit_id = view.kwargs.get("pk")
         return self.check_habit_belongs_to_any_user_space(habit_id, user_spaces)
 
 
 
     def check_habit_serializer_has_space_where_user_belongs(self, habit_serializer, user_spaces):
-        habit_serializer_spaces = habit_serializer.validated_data['spaces']
+        habit_serializer_spaces = habit_serializer.validated_data.get('spaces', [])
         for habit_space in habit_serializer_spaces:
             if habit_space not in user_spaces:
                 return False

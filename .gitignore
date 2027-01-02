@@ -5,6 +5,7 @@
 __pycache__/
 **/.vscode/
 static/
+staticfiles/
 env/
 idea/
 
@@ -14,6 +15,7 @@ firebase-service-account.json
 
 # Local environment variables — contains secrets, never commit
 .env
+.env.*
 
 
 # __________Front-end________

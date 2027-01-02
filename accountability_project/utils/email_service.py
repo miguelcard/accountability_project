@@ -111,3 +111,18 @@ def send_space_invite_email(
         space_name,
         result.get("id"),
     )
+
+
+def send_report_notification_email(to_email: str, report_id: int, target_type: str, reason: str) -> None:
+    """
+    Tells the operator that a report is waiting. Carries no user-written content.
+
+    Raises an exception if the Resend API call fails.
+    """
+    resend.api_key = _api_key()
+    resend.Emails.send({
+        "from": settings.DEFAULT_FROM_EMAIL,
+        "to": [to_email],
+        "subject": f"AvidHabits report #{report_id}: {reason}",
+        "text": f"A {target_type.lower()} was reported ({reason}).\nReview report #{report_id} in the Django admin, under Reports.",
+    })

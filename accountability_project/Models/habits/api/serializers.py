@@ -97,6 +97,9 @@ def _next_time_frame_period_start(today: datetime.date, new_time_frame: str) -> 
         return today + datetime.timedelta(days=days_until_monday)
 
 
+MAX_TIMES_PER_PERIOD = {'W': 7, 'M': 31}
+
+
 class RecurrentHabitSerializerToWrite(serializers.ModelSerializer):
     spaces = serializers.PrimaryKeyRelatedField(
         many=True, 
@@ -110,6 +113,18 @@ class RecurrentHabitSerializerToWrite(serializers.ModelSerializer):
             "owner",
         )
     
+    def validate(self, attrs):
+        if 'times' not in attrs and 'time_frame' not in attrs:
+            return attrs
+        times = attrs.get('times', getattr(self.instance, 'times', None))
+        time_frame = attrs.get('time_frame', getattr(self.instance, 'time_frame', None))
+        if times is None:
+            return attrs
+        most = MAX_TIMES_PER_PERIOD.get(time_frame, max(MAX_TIMES_PER_PERIOD.values()))
+        if not 1 <= times <= most:
+            raise serializers.ValidationError({'times': [f'Choose a number from 1 to {most}.']})
+        return attrs
+
     # Method that catches the DB uniqueness/constraint failure (an IntegrityError) and handles it gracefully for the client
     # This ensures that for now one habit can only belong to one space, while still having a join table between them. 
     # It wraps the  creation + join table modifications in transaction.atomic() so a failed add() rolls back the created habit.
@@ -340,7 +355,7 @@ class RecurrentHabitSerializerToWrite(serializers.ModelSerializer):
 class RecurrentHabitSerializerToPatch(RecurrentHabitSerializerToWrite):
     # Set the fields with required=False by default
     times = serializers.IntegerField(required=False)
-    time_frame = serializers.CharField(required=False)
+    time_frame = serializers.ChoiceField(choices=RecurrentHabit.TIME_FRAME_CHOICES, required=False)
     title = serializers.CharField(required=False)
 
 
@@ -442,7 +457,7 @@ def _compute_streak(habit: RecurrentHabit) -> dict:
             start, end = month_bounds(anchor)
 
         count = period_done_count(start, end)
-        is_complete = count >= required
+        is_complete = count >= max(required, 1)
 
         if first_period:
             first_period = False

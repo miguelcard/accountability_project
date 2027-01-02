@@ -6,3 +6,5 @@ COPY requirements.txt ./
 RUN pip install -r requirements.txt
 COPY . ./
 RUN ls -a
+
+CMD ["sh", "start.sh"]

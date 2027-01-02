@@ -13,7 +13,7 @@ docker-compose.yml, db/        Local stack
 openspec/                      Specs and change proposals
 accountability_project/        Django root (manage.py, Dockerfile, requirements.txt)
   accountability_project/settings/   base.py, local.py (default), production.py
-  Models/users|habits|spaces|notifications/
+  Models/users|habits|spaces|notifications|reports/
                                models.py, api/ (api, serializers, urls, permissions), tests
   firebase/                    Authentication class and App Check middleware
   utils/                       Email service, API exceptions
@@ -44,13 +44,21 @@ Before calling a change done, run the system check, the migration check and the 
 - An anonymous account that links an email is upgraded in place (same `firebase_uid`).
 - App Check middleware covers `/api/`. `FIREBASE_APP_CHECK_ENFORCEMENT` is `monitoring` (default) or `enforced`.
 - Permission classes live in each app's `api/permissions.py`.
+- Through the API a user may only write the fields in `EDITABLE_PROFILE_FIELDS` (`Models/users/api/serializers.py`). Keep everything else server-set: making more fields writable can grant admin rights.
+- Creating a user needs `terms_version` (username choice and invite acceptance). `is_active=False` suspends an account.
+- The API renders JSON only. Never enable DRF's browsable HTML renderer: its forms list every row a related field accepts, which exposes other users' data.
+- A view whose queryset is `.objects.all()` needs a permission check for reads too; prefer filtering the queryset by `request.user`. Who-can-reach-what tests are in `Models/users/test_access_rules.py`.
 
 ## Domain rules
 
 - Free-tier limits are constants on the models: spaces created and joined per user, members per space, habits per user per space. The habit limit raises `LimitReachedException` with an `error.code`; space limits raise Django `ValidationError`, and the member limit carries `SPACE_MEMBER_LIMIT_REACHED`. The frontend maps these to messages, so treat codes and error shapes as part of the API contract.
 - XP and streaks are computed against the habit config that was in effect in each period (`RecurrentHabitConfigHistory`, `Models/habits/xp_utils.py`).
 - Push goes through `Models/notifications/services.notify_user`, which never raises. Call it with `transaction.on_commit`.
-- Space creation, invite and device endpoints are rate limited. Local settings cache in memory, production in Redis.
+- Space creation, invite and device endpoints are rate limited. Local settings cache in memory, production in Redis. Invitation emails also have daily limits per connection and per guest account (`Models/spaces/api/api.py`); tests that send them clear the cache first.
+
+- Blocking: while `Block.exists_between(a, b)`, neither can add the other to a space or find them in the username search. Anything new that lets one user reach another must check it.
+- Never assume an account owns its email: sign-up does not require confirming it. Adding by email goes through `email_is_confirmed` (`Models/spaces/api/api.py`); an unconfirmed address gets an invitation instead. Tests adding an existing account by email patch it.
+- A habit is linked to a space only from the habit side, by its owner, and only to a space they belong to.
 
 ## API changes
 
@@ -61,6 +69,7 @@ Routes are under `/api/v1/`. When a response shape or error code changes, update
 - `cleanup_expired_invites` (run daily by the `invite_cleanup` service)
 - `cleanup_unused_guest_users --dry-run`
 - `cleanup_orphan_firebase_guests` (dry run unless `--delete`)
+- `delete_account <username|email>` (deletion requests by email; dry run unless `--delete`)
 - `send_test_push`, `fix_config_history`
 
 The cleanup and fix commands change or delete data. Run them only when asked, dry run first. **Never enable Firebase's automatic clean-up of anonymous accounts**: it would orphan guests who have data (see `README.md`).
@@ -79,3 +88,7 @@ Don't read, print or commit `.env` or `firebase-service-account.json`.
 ## Git
 
 The default branch is `master`. Commit or push only when asked.
+
+## Before release
+
+The app is not released yet, and the frontend's legal pages still have `YOUR_` placeholders, the hosting provider among them (`lib/legal-details.ts` in the frontend repo). When hosting or release work comes up, remind the user.

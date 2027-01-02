@@ -47,6 +47,7 @@ LOCAL_APPS = [
     'Models.habits.apps.HabitsConfig',
     'Models.spaces.apps.SpacesConfig',
     'Models.notifications.apps.NotificationsConfig',
+    'Models.reports.apps.ReportsConfig',
     'firebase.apps.FirebaseConfig',
 ]
 
@@ -172,6 +173,9 @@ MEDIA_ROOT = os.path.join(BASE_DIR, 'static/media/')
 
 
 REST_FRAMEWORK = {
+    # JSON only. DRF's browsable HTML pages add forms whose dropdowns list every row a related field
+    # accepts, which showed every user's habit titles and space names to anyone who asked for HTML.
+    'DEFAULT_RENDERER_CLASSES': ['rest_framework.renderers.JSONRenderer'],
     # Default authentication for all views 
     'DEFAULT_AUTHENTICATION_CLASSES': [
         'firebase.authentication.FirebaseAuthentication',
@@ -251,5 +255,8 @@ DEFAULT_FROM_EMAIL = os.environ.get('DEFAULT_FROM_EMAIL', 'noreply@example.com')
 AVIDHABITS_LOGO_URL = os.environ.get('AVIDHABITS_LOGO_URL', '')
 # Full URL of the frontend app, used to build invite links in emails
 FRONTEND_URL = os.environ.get('FRONTEND_URL', 'http://localhost:3000')
+
+# Where to email when somebody reports content. Empty: reports are only listed in the Django admin.
+REPORT_NOTIFICATION_EMAIL = os.environ.get('REPORT_NOTIFICATION_EMAIL', '')
 
 

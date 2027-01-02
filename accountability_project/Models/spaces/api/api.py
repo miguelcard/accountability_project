@@ -1,5 +1,4 @@
 import logging
-import re
 from django.conf import settings
 from django.db.models import Count, Prefetch
 from django.shortcuts import get_object_or_404
@@ -10,8 +9,8 @@ from rest_framework import generics, status
 from Models.spaces.models import Space, SpaceRole, PendingInvite, PENDING_INVITE_EXPIRY_DAYS, is_member_limit_error
 from Models.users.models import User
 from Models.users.profile import create_profile
-from Models.spaces.api.exceptions import SpaceMemberLimitReached
-from Models.spaces.api.serializers import SimpleUserSerializer, SpaceSerializer, SpaceSerializerToReadWithHabitsAndMembers, SpaceRoleSerializer, SpaceRoleSerializerForEdition, PendingInviteSerializer
+from Models.spaces.api.exceptions import InviteEmailLimitReached, SpaceMemberAlreadyExists, SpaceMemberLimitReached
+from Models.spaces.api.serializers import EMAIL_PATTERN, SimpleUserSerializer, SpaceSerializer, SpaceSerializerToReadWithHabitsAndMembers, SpaceRoleSerializer, SpaceRoleSerializerForEdition, PendingInviteSerializer
 from django.db.models import Q
 from Models.spaces.api.pagination import SpacesPagination, SpaceHabitsPagination, GenericPagination
 from Models.habits.models import CheckMark, RecurrentHabitConfigHistory
@@ -25,15 +24,48 @@ from Models.spaces.api.permissions import BelongsToSpaceFromSpaceRole, HasEqualO
 from rest_framework.exceptions import NotFound, PermissionDenied
 from django.core.exceptions import ValidationError
 from rest_framework.exceptions import ValidationError as DRFValidationError
+from django_ratelimit.core import is_ratelimited
 from django_ratelimit.decorators import ratelimit
 from django.utils.decorators import method_decorator
 from resend.exceptions import ResendError
 from utils.email_service import send_space_invite_email
 from Models.notifications.services import notify_user
 
-_EMAIL_PATTERN = re.compile(r'^[\w\.-]+@[a-zA-Z\d\.-]+\.[a-zA-Z]{2,}$')
 
 logger = logging.getLogger(__name__)
+
+# Invitation emails per day. A new guest account costs nothing, so a limit per account alone would stop
+# nobody: emails are also counted per connection (IP address), whoever sends them.
+GUEST_INVITE_EMAILS_PER_DAY = 5
+INVITE_EMAILS_PER_IP_PER_DAY = 20
+
+
+def email_is_confirmed(user) -> bool:
+    """
+    Whether the owner of this account has shown that its email address is theirs, by opening a link sent
+    to it. Signing up does not require that, so the account may use somebody else's address.
+    Anything unclear counts as no: the invitation sent instead reaches whoever really owns the address.
+    """
+    if not user.firebase_uid:
+        return True  # made by an operator, not by signing up
+    try:
+        record = firebase_auth.get_user(user.firebase_uid)
+    except Exception:
+        logger.warning('Could not check the email of user id=%s with Firebase', user.pk, exc_info=True)
+        return False
+    return bool(record.email_verified) and (record.email or '').lower() == (user.email or '').lower()
+
+
+def count_invite_email_orelse_throw_error(request):
+    """Counts one invitation email that is about to be sent, and refuses it if that is one too many."""
+    limits = [('invite-email-ip', 'ip', INVITE_EMAILS_PER_IP_PER_DAY)]
+    if request.user.is_anonymous_firebase_user:
+        # First, so that a guest who is over their own limit does not use up the connection's
+        limits.insert(0, ('invite-email-guest', 'user', GUEST_INVITE_EMAILS_PER_DAY))
+    for group, key, limit in limits:
+        if is_ratelimited(request, group=group, key=key, rate=f'{limit}/d', increment=True):
+            logger.warning('Daily invite email limit reached. group=%s user=%s', group, request.user.pk)
+            raise InviteEmailLimitReached(limit)
 
 
 class SpaceRoleCleanupMixin:
@@ -204,7 +236,9 @@ class SpaceHabitsApiView(generics.GenericAPIView):
                 specific_serializer = GoalSerializerToRead(habit, context=context)
             response_data.append(specific_serializer.data)
 
-        return response_data
+        if page is not None:
+            return self.get_paginated_response(response_data)
+        return Response(response_data)
             
    
 # DELETE (self-removal)
@@ -231,8 +265,8 @@ class SpaceRoleDeleteApiView(SpaceRoleCleanupMixin, generics.GenericAPIView):
 class SpaceRoleInviteApiView(generics.CreateAPIView):
     """
     Creates a SpaceRole / a role for a user in a space.
-    If the given email does not belong to any existing user, a PendingInvite is created
-    and an invitation email is sent via Resend so the recipient can sign up and join.
+    If the given email does not belong to any existing user, or to one who never confirmed it, a
+    PendingInvite is created and an invitation email is sent via Resend so the recipient can join.
     """
     permission_classes = [IsAuthenticated, BelongsToSpaceFromSpaceRole, HasEqualOrHigherRoleAsNewUser]
     serializer_class = SpaceRoleSerializer
@@ -261,12 +295,19 @@ class SpaceRoleInviteApiView(generics.CreateAPIView):
             )
 
         username_email = request.data.get('username_email', '').strip()
+        is_email = bool(EMAIL_PATTERN.match(username_email))
+        existing = User.objects.filter(email__iexact=username_email).first() if is_email else None
 
-        # Only intercept when the input looks like an email and no user has that email yet.
-        if _EMAIL_PATTERN.match(username_email) and not User.objects.filter(email__iexact=username_email).exists():
+        # An address nobody has gets an invitation by email. So does one whose account never confirmed it:
+        # that account may not be its owner's, and only the owner can read the invitation.
+        if is_email and (existing is None or not email_is_confirmed(existing)):
             username_email = username_email.lower()
             space_id = request.data.get('space')
             space = get_object_or_404(Space, pk=space_id)
+            if existing is not None:
+                if space.spaceroles.filter(member=existing).exists():
+                    raise SpaceMemberAlreadyExists()
+                SpaceRoleSerializer.check_nobody_is_blocked_orelse_throw_error(request.user, existing)
 
             # Replace any previous pending (unaccepted) invite for this email+space
             # so re-inviting refreshes the expiry and resends the email.
@@ -282,6 +323,8 @@ class SpaceRoleInviteApiView(generics.CreateAPIView):
                 if space.is_full(include_pending_invites=True):
                     logger.info(f'Invite to {username_email} rejected, space {space.id} has no seats left (limit "{space.member_limit}")')
                     raise SpaceMemberLimitReached(space.member_limit)
+                # Last check before an email goes out. Raising also keeps the invite that was being replaced
+                count_invite_email_orelse_throw_error(request)
                 invite = PendingInvite.objects.create(
                     email=username_email,
                     space=space,
@@ -365,7 +408,7 @@ class SpaceRoleEditApiView(generics.RetrieveUpdateAPIView):
         # below sample code returns all the SpaceRoles that belong to a Space where the request user is an admin, 
         # but it can be replaced by IsSpaceAdminWhereSpaceRoleBelongsOrReadOnly, the only difference is that permission class writes custom error message
         # return SpaceRole.objects.filter(space__in = Space.objects.filter(spaceroles__member=self.request.user, spaceroles__role='admin'))
-        return SpaceRole.objects.all()
+        return SpaceRole.objects.filter(space__members=self.request.user)
 
     def get_serializer_class(self):
         serializer_class = self.serializer_class
@@ -409,6 +452,8 @@ class SpaceMemberRemoveApiView(SpaceRoleCleanupMixin, generics.GenericAPIView):
         except SpaceRole.DoesNotExist:
             raise NotFound('User does not belong to this Space')
         
+        # Somebody thrown out must not get back in through an invitation they sent
+        PendingInvite.objects.filter(space=space, invited_by=space_role.member, accepted=False).delete()
         self.cleanup_space_role(space_role, delete_habits=False)
         return Response(status=status.HTTP_204_NO_CONTENT)
 
@@ -442,7 +487,6 @@ class SpaceUsersApiView(generics.ListAPIView):
     # filter_fields = [] 
     ordering_fields = [
         "username",
-        "email",
         "is_active",
         "updated_at",
         ]
@@ -553,7 +597,7 @@ class InviteDetailsApiView(generics.GenericAPIView):
 
         try:
             invite = PendingInvite.objects.select_related('space').get(token=token)
-        except PendingInvite.DoesNotExist:
+        except (PendingInvite.DoesNotExist, ValidationError):  # ValidationError: not even a UUID
             # Expired invites are eventually purged by the cleanup_expired_invites command.
             return Response(
                 {"detail": "This invite link is invalid or has expired."},
@@ -635,7 +679,7 @@ class InviteAcceptApiView(generics.GenericAPIView):
         # Lock the row to prevent two simultaneous requests from both accepting the same invite.
         try:
             invite = PendingInvite.objects.select_for_update().get(token=token)
-        except PendingInvite.DoesNotExist:
+        except (PendingInvite.DoesNotExist, ValidationError):
             return Response({"detail": "Invite not found."}, status=status.HTTP_404_NOT_FOUND)
 
         if invite.accepted:
@@ -654,8 +698,8 @@ class InviteAcceptApiView(generics.GenericAPIView):
         user = request.user
         if user.profile_pending:
             # First time this person is persisted: create their user with the username they chose.
-            # Raises 400 (username missing/invalid/taken) and rolls everything back.
-            user = create_profile(request.auth, request.data.get('username'))
+            # Raises 400 (username missing/invalid/taken, terms not accepted) and rolls everything back.
+            user = create_profile(request.auth, request.data.get('username'), request.data.get('terms_version'))
 
         try:
             SpaceRole.objects.create(member=user, space=invite.space, role='member')

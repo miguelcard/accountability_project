@@ -3,6 +3,7 @@ from io import StringIO
 from threading import Barrier, Thread
 from unittest.mock import patch
 
+from django.core.cache import cache
 from django.core.management import call_command
 from django.db import connection, transaction
 from django.core.management.base import CommandError
@@ -12,6 +13,7 @@ from django.urls import reverse
 from django.utils import timezone
 from rest_framework.test import APIClient
 
+from Models.habits.models import RecurrentHabit
 from Models.users.models import User
 from .models import Space, SpaceRole, PendingInvite, MAX_CREATED_SPACES_PER_USER, MAX_MEMBERS_PER_SPACE_FREE_TIER, is_member_limit_error
 
@@ -255,6 +257,7 @@ class InviteNewEmailTests(TestCase):
     """
 
     def setUp(self):
+        cache.clear()
         self.client = APIClient()
         self.admin = make_user('admin', 'admin@test.com')
         self.space = make_space(self.admin)
@@ -271,6 +274,28 @@ class InviteNewEmailTests(TestCase):
         self.assertEqual(resp.status_code, 200)
         self.assertTrue(PendingInvite.objects.filter(email='newperson@example.com', space=self.space).exists())
         mock_send.assert_called_once()
+
+    @patch('Models.spaces.api.api.send_space_invite_email')
+    def test_invite_email_with_a_plus_sign(self, mock_send):
+        resp = self.client.post(self.url, {
+            'username_email': 'new.person+habits@example.com',
+            'role': 'member',
+            'space': self.space.id,
+        })
+        self.assertEqual(resp.status_code, 200)
+        self.assertTrue(PendingInvite.objects.filter(email='new.person+habits@example.com', space=self.space).exists())
+        self.assertEqual(mock_send.call_args.kwargs['to_email'], 'new.person+habits@example.com')
+
+    @patch('Models.spaces.api.api.email_is_confirmed', return_value=True)
+    def test_adds_an_existing_user_whose_email_has_a_plus_sign(self, _confirmed):
+        user = make_user('plus_user', 'plus+habits@example.com')
+        resp = self.client.post(self.url, {
+            'username_email': 'Plus+Habits@example.com',
+            'role': 'member',
+            'space': self.space.id,
+        })
+        self.assertEqual(resp.status_code, 201)
+        self.assertTrue(SpaceRole.objects.filter(member=user, space=self.space).exists())
 
     @patch('Models.spaces.api.api.send_space_invite_email')
     def test_invite_unknown_email_sends_correct_args(self, mock_send):
@@ -329,8 +354,9 @@ class InviteNewEmailTests(TestCase):
         self.assertIn("can't send invitation emails", resp.json()['detail'])
         self.assertFalse(PendingInvite.objects.filter(email='newperson@example.com').exists())
 
+    @patch('Models.spaces.api.api.email_is_confirmed', return_value=True)
     @patch('Models.spaces.api.api.send_space_invite_email')
-    def test_invite_existing_user_uses_normal_path(self, mock_send):
+    def test_invite_existing_user_uses_normal_path(self, mock_send, _confirmed):
         existing = make_user('existing', 'existing@test.com')
         resp = self.client.post(self.url, {
             'username_email': 'existing@test.com',
@@ -342,8 +368,9 @@ class InviteNewEmailTests(TestCase):
         self.assertFalse(PendingInvite.objects.filter(email='existing@test.com').exists())
         mock_send.assert_not_called()
 
+    @patch('Models.spaces.api.api.email_is_confirmed', return_value=True)
     @patch('Models.spaces.api.api.send_space_invite_email')
-    def test_invite_existing_user_by_email_is_case_insensitive(self, mock_send):
+    def test_invite_existing_user_by_email_is_case_insensitive(self, mock_send, _confirmed):
         make_user('existing', 'existing@test.com')
         resp = self.client.post(self.url, {
             'username_email': 'Existing@Test.com',
@@ -542,6 +569,7 @@ class InviteAcceptTests(TestCase):
 
 class SpaceAddedPushTests(TestCase):
     def setUp(self):
+        cache.clear()
         self.client = APIClient()
         self.admin = make_user('admin2', 'admin2@test.com')
         self.member = make_user('member2', 'member2@test.com')
@@ -608,6 +636,7 @@ class SpaceAddedPushTests(TestCase):
 
 class SpaceMemberLimitTests(TestCase):
     def setUp(self):
+        cache.clear()
         self.client = APIClient()
         self.limit = MAX_MEMBERS_PER_SPACE_FREE_TIER
         self.admin = make_user('limit_admin', 'limit_admin@test.com')
@@ -806,6 +835,7 @@ class ExistingSpaceMemberInviteTests(TestCase):
     """Re-adding an existing member must never change their role."""
 
     def setUp(self):
+        cache.clear()
         self.client = APIClient()
         self.admin = make_user('existing_admin', 'existing_admin@test.com')
         self.space = make_space(self.admin)
@@ -874,6 +904,7 @@ class ExistingSpaceMemberInviteTests(TestCase):
 
 class PendingInviteManagementTests(TestCase):
     def setUp(self):
+        cache.clear()
         self.client = APIClient()
         self.admin = make_user('inv_admin', 'inv_admin@test.com')
         self.space = make_space(self.admin)
@@ -1073,3 +1104,43 @@ class InviteRateLimitTests(TestCase):
         self.assertEqual(resp.status_code, 429)
         self.assertEqual(resp.data['error']['code'], 'RATE_LIMIT_EXCEEDED')
         self.assertEqual(resp.data['error']['meta']['limit'], 10)
+
+
+class MemberEmailPrivacyTests(TestCase):
+    """Members of a space must never receive each other's email address."""
+
+    def setUp(self):
+        cache.clear()
+        self.admin = make_user('priv_admin', 'priv_admin@test.com')
+        self.member = make_user('priv_member', 'priv_member@test.com')
+        self.space = make_space(self.admin)
+        SpaceRole.objects.create(member=self.member, space=self.space, role='member')
+        habit = RecurrentHabit.objects.create(owner=self.admin, title='Shared habit', times=3, time_frame='W')
+        habit.spaces.add(self.space)
+        self.client = APIClient()
+        self.client.force_authenticate(user=self.member)
+
+    def test_space_habits_are_listed(self):
+        response = self.client.get(reverse('spaces-habits-list', args=[self.space.id]))
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.data['count'], 1)
+        self.assertEqual([habit['title'] for habit in response.data['results']], ['Shared habit'])
+
+    def test_no_space_endpoint_returns_another_members_email(self):
+        urls = [
+            reverse('spaces'),
+            reverse('spaces-detail', args=[self.space.id]),
+            reverse('spaces-detail-simple', args=[self.space.id]),
+            reverse('space-users-list', args=[self.space.id]),
+            reverse('spaceroles-list', args=[self.space.id]),
+            reverse('spaces-habits-list', args=[self.space.id]),
+            reverse('calendar-checkmark-list', args=[self.space.id]),
+            reverse('space-invites-list', args=[self.space.id]),
+        ]
+        for url in urls:
+            with self.subTest(url=url):
+                response = self.client.get(url)
+
+                self.assertEqual(response.status_code, 200)
+                self.assertNotIn(self.admin.email, response.content.decode())

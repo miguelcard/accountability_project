@@ -6,12 +6,14 @@ one moment their Django user row is created, so abandoned sessions (closed app, 
 out, deleted account...) never leave a row behind.
 """
 import logging
+from datetime import date
 
 from django.db import IntegrityError, transaction
+from django.utils import timezone
 from rest_framework import serializers
 
 from firebase.authentication import FirebaseAuthentication
-from Models.users.api.serializers import UsernameRulesMixin, case_insensitive_username_validators
+from Models.users.api.serializers import TermsAcceptanceSerializer, UsernameRulesMixin, case_insensitive_username_validators
 from Models.users.models import User
 
 logger = logging.getLogger(__name__)
@@ -22,10 +24,28 @@ class ChosenUsernameSerializer(UsernameRulesMixin, serializers.Serializer):
     username = serializers.CharField(validators=case_insensitive_username_validators())
 
 
-def create_profile(decoded_token: dict, raw_username) -> User:
+def parse_terms_version(raw_terms_version) -> date:
+    """Raises a rest_framework ValidationError unless a version of the terms was actually sent."""
+    serializer = TermsAcceptanceSerializer(data={} if raw_terms_version is None else {'terms_version': raw_terms_version})
+    serializer.is_valid(raise_exception=True)
+    return serializer.validated_data['terms_version']
+
+
+def record_terms_acceptance(user: User, version: date) -> None:
+    """Remembers the newest version of the terms the user accepted, and when. Older ones change nothing."""
+    if user.terms_version and user.terms_version >= version:
+        return
+    user.terms_version = version
+    user.terms_accepted_at = timezone.now()
+    user._history_user = user  # see FirebaseAuthentication._get_or_create_user
+    user.save(update_fields=['terms_version', 'terms_accepted_at', 'updated_at'])
+
+
+def create_profile(decoded_token: dict, raw_username, raw_terms_version) -> User:
     """
     Creates (and returns) the Django user for the Firebase account of ``decoded_token`` with the chosen
-    username. Nothing is persisted if the username is invalid or taken, or the Firebase account is gone.
+    username. Nobody gets an account without accepting the terms: nothing is persisted if they were not,
+    if the username is invalid or taken, or if the Firebase account is gone.
 
     If the user already exists (e.g. the same request sent twice) the existing user is returned and its
     username is set to the chosen one.
@@ -37,6 +57,7 @@ def create_profile(decoded_token: dict, raw_username) -> User:
     serializer = ChosenUsernameSerializer(data={'username': raw_username})
     serializer.is_valid(raise_exception=True)
     username = serializer.validated_data['username']
+    terms_version = parse_terms_version(raw_terms_version)
 
     email = decoded_token.get('email')
     if email and User.objects.filter(email__iexact=email).exclude(firebase_uid=decoded_token['uid']).exists():
@@ -51,6 +72,7 @@ def create_profile(decoded_token: dict, raw_username) -> User:
                 user.username = username
                 user._history_user = user  # see FirebaseAuthentication._get_or_create_user
                 user.save(update_fields=['username', 'updated_at'])
+            record_terms_acceptance(user, terms_version)
     except IntegrityError:
         # Someone took the username between the check above and the save.
         raise serializers.ValidationError({'username': ['A user with that username already exists.']})

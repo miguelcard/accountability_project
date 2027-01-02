@@ -3,18 +3,22 @@ from django.db import models, transaction
 from django.db.models import fields
 from rest_framework import serializers
 from Models.spaces.models import Space, SpaceRole, PendingInvite
-from Models.spaces.api.exceptions import SpaceMemberAlreadyExists, SpaceMemberLimitReached
+from Models.spaces.api.exceptions import SpaceMemberAlreadyExists, SpaceMemberLimitReached, UserCannotBeAdded
 from Models.habits.api.serializers import HabitTagSerializer
 from Models.habits.models import BaseHabit, RecurrentHabit
 from Models.habits.api.serializers import GoalSerializerToRead, RecurrentHabitSerializerToRead
-from Models.users.models import User
+from Models.users.models import Block, User
 import re
 
 logger = logging.getLogger(__name__)
 
+# Tells an email address from a username. Allows '+' and the other characters that are valid before the @.
+EMAIL_PATTERN = re.compile(r"^[\w.!#$%&'*+/=?^`{|}~-]+@[a-zA-Z\d.-]+\.[a-zA-Z]{2,}$")
+
 class SimpleUserSerializer(serializers.ModelSerializer):
     """
     Serializer to retrieve general information about the users belonging to the space, which other users can also see.
+    Never add the email address or other private data here.
     If space context is provided, includes spacerole information for that specific space.
     """
     spacerole = serializers.SerializerMethodField()
@@ -26,7 +30,6 @@ class SimpleUserSerializer(serializers.ModelSerializer):
             "username",
             "name",
             "avatar_seed",
-            "email",
             "about",
             "is_active",
             "spacerole"
@@ -36,7 +39,6 @@ class SimpleUserSerializer(serializers.ModelSerializer):
             "username",
             "name",
             "avatar_seed",
-            "email",
             "about",
             "is_active",
             "spacerole"
@@ -73,7 +75,8 @@ class SimpleUserSerializer(serializers.ModelSerializer):
         
 class SpaceSerializer(serializers.ModelSerializer):
     
-    space_habits = serializers.PrimaryKeyRelatedField(queryset=BaseHabit.objects.all(), many=True, allow_null=True, required=False)
+    # Habits are linked from their own side (see the habit serializers), by their owner
+    space_habits = serializers.PrimaryKeyRelatedField(many=True, read_only=True)
 
     class Meta:
         model = Space
@@ -156,10 +159,16 @@ class SpaceRoleSerializer(serializers.ModelSerializer):
             # through the admin-only SpaceRoleEditApiView endpoint.
             if space.spaceroles.filter(member=user).exists():
                 raise SpaceMemberAlreadyExists()
+            self.check_nobody_is_blocked_orelse_throw_error(self.context['request'].user, user)
             self.check_number_of_spaces_where_user_belongs_orelse_thow_validation_error(user)
             self.check_space_has_room_for_user_orelse_throw_validation_error(space, user)
             space_role = SpaceRole.objects.create(member=user, **validated_data)  # Create SpaceRole with user instance
         return space_role
+
+    @staticmethod
+    def check_nobody_is_blocked_orelse_throw_error(requester, user):
+        if Block.exists_between(requester, user):
+            raise UserCannotBeAdded(blocked_by_requester=Block.objects.filter(blocker=requester, blocked=user).exists())
 
     def check_space_has_room_for_user_orelse_throw_validation_error(self, space, user):
         # Seats held by valid pending invites count too, except the invite sent to this same user's email
@@ -180,9 +189,8 @@ class SpaceRoleSerializer(serializers.ModelSerializer):
         username_email = validated_data.pop('username_email').strip()  # Remove username from validated data
 
         # distinguish if the the string sent is the user's username or email
-        email_pattern = r'^[\w\.-]+@[a-zA-Z\d\.-]+\.[a-zA-Z]{2,}$'
         try:
-            if re.match(email_pattern, username_email):
+            if EMAIL_PATTERN.match(username_email):
                 user = User.objects.get(email__iexact=username_email)   # Get user instance by email
             else:
                 user = User.objects.get(username=username_email.lower())  # Usernames are stored lowercase
