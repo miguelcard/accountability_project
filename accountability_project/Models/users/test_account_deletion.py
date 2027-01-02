@@ -19,7 +19,7 @@ from Models.notifications.models import DeviceToken
 from Models.spaces.models import PendingInvite, Space, SpaceRole
 from Models.users.models import User
 
-DELETE_FIREBASE = 'Models.users.api.api.firebase_auth.delete_user'
+DELETE_FIREBASE = 'Models.users.account_deletion.firebase_auth.delete_user'
 
 
 def make_user(username, anonymous=False) -> User:
@@ -194,6 +194,17 @@ class AccountDeletionTests(TestCase):
 
         self.assertFalse(PendingInvite.objects.filter(pk=mine.pk).exists())
         self.assertTrue(PendingInvite.objects.filter(pk=someone_elses.pk).exists())
+
+    @patch(DELETE_FIREBASE)
+    def test_accepted_invites_are_removed_too_so_no_email_is_kept(self, _mock):
+        other = make_user('inviter')
+        accepted = PendingInvite.objects.create(
+            email='leaver@test.com', space=make_space(other), invited_by=other, accepted=True,
+        )
+
+        client_for(self.user).delete(self.url)
+
+        self.assertFalse(PendingInvite.objects.filter(pk=accepted.pk).exists())
 
     @patch(DELETE_FIREBASE)
     def test_invites_sent_by_the_deleted_user_are_kept_with_no_inviter(self, _mock):

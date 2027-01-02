@@ -34,6 +34,7 @@ from Models.users.models import User
 logger = logging.getLogger(__name__)
 
 USERNAME_REQUIRED_CODE = 'USERNAME_REQUIRED'
+ACCOUNT_SUSPENDED_CODE = 'ACCOUNT_SUSPENDED'
 
 
 def username_required_error() -> exceptions.PermissionDenied:
@@ -94,6 +95,12 @@ class FirebaseAuthentication(BaseAuthentication):
             if not getattr(view, "allow_provisional_user", False):
                 raise username_required_error()
             user = self._new_user_from_token(decoded_token)
+        elif not user.is_active:
+            # Set in the Django admin by a moderator
+            raise exceptions.PermissionDenied({
+                'detail': 'This account has been suspended.',
+                'error': {'code': ACCOUNT_SUSPENDED_CODE},
+            })
 
         # Return (user, auth_info) — DRF stores auth_info in request.auth
         return (user, decoded_token)

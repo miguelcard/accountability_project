@@ -2,15 +2,14 @@ import logging
 import time
 
 from django.http import request
-from firebase_admin import auth as firebase_auth
 from firebase_admin.exceptions import FirebaseError
 from firebase.authentication import username_required_error
-from Models.spaces.api.api import SpaceRoleCleanupMixin
-from Models.users.profile import create_profile
-from Models.spaces.models import PendingInvite, SpaceRole
+from Models.users.account_deletion import delete_account
+from Models.users.blocking import block_user
+from Models.users.profile import create_profile, parse_terms_version, record_terms_acceptance
 from rest_framework.permissions import IsAdminUser
-from Models.users.models import User, Tag, Language
-from Models.users.api.serializers import CheckEmailSerializer, CheckUsernameSerializer, UserSerializer, GetAuthenticatedUserSerializer, LanguageSerializer, TagSerializer, UsernameAndEmailSerializer, XPStatsSerializer, PublicUserXPStatsSerializer
+from Models.users.models import Block, User, Tag, Language
+from Models.users.api.serializers import BlockedUserSerializer, BlockUserSerializer, CheckEmailSerializer, CheckUsernameSerializer, UserSerializer, GetAuthenticatedUserSerializer, LanguageSerializer, TagSerializer, UsernameAndEmailSerializer, XPStatsSerializer, PublicUserXPStatsSerializer
 from rest_framework import status, generics, mixins 
 from rest_framework.response import Response
 from rest_framework.permissions import IsAuthenticated
@@ -19,13 +18,17 @@ from Models.users.api.pagination import GenericUserPagination
 from django.db.models import Q, Sum
 from django.db import models as django_models
 from django.db import IntegrityError, transaction
+from django_ratelimit.core import is_ratelimited
 from rest_framework import permissions
-from rest_framework.exceptions import ValidationError
+from rest_framework.exceptions import NotFound, ValidationError
 
 logger = logging.getLogger(__name__)
 
 # How recent the Firebase sign-in must be to allow deleting a registered account.
 ACCOUNT_DELETE_MAX_AUTH_AGE_SECONDS = 5 * 60
+
+# Per IP address. Signing up checks the address on every keystroke, so this is generous
+EMAIL_LOOKUP_RATE = '200/h'
 
 class LoggedInUserApiView(generics.RetrieveUpdateDestroyAPIView):
     serializer_class = UserSerializer
@@ -50,9 +53,12 @@ class LoggedInUserApiView(generics.RetrieveUpdateDestroyAPIView):
 
     def update(self, request, *args, **kwargs):
         if request.user.profile_pending:
-            # Choosing a username is what creates the user (only username is read, anything else is ignored)
-            user = create_profile(request.auth, request.data.get('username'))
+            # Choosing a username is what creates the user (only username and terms are read, anything else is ignored)
+            user = create_profile(request.auth, request.data.get('username'), request.data.get('terms_version'))
             return Response(GetAuthenticatedUserSerializer(user).data)
+        if 'terms_version' in request.data:
+            # An existing account accepting the terms: for the first time, or a newer version of them
+            record_terms_acceptance(request.user, parse_terms_version(request.data['terms_version']))
         return super().update(request, *args, **kwargs)
 
     def delete(self, request, *args, **kwargs):
@@ -80,16 +86,9 @@ class LoggedInUserApiView(generics.RetrieveUpdateDestroyAPIView):
                 status=status.HTTP_403_FORBIDDEN,
             )
 
-        firebase_uid = user.firebase_uid
-        email = user.email
         user_id = user.id
         try:
-            with transaction.atomic():
-                self._leave_all_spaces(user)
-                PendingInvite.objects.filter(email__iexact=email, accepted=False).delete()
-                user.delete()
-                if firebase_uid:
-                    self._delete_firebase_user(firebase_uid)
+            delete_account(user)
         except FirebaseError:
             logger.exception('Could not delete Firebase user for django user id=%s; rolled back', user_id)
             return Response(
@@ -106,20 +105,6 @@ class LoggedInUserApiView(generics.RetrieveUpdateDestroyAPIView):
         if not isinstance(auth_time, (int, float)):
             return False
         return time.time() - auth_time <= ACCOUNT_DELETE_MAX_AUTH_AGE_SECONDS
-
-    @staticmethod
-    def _leave_all_spaces(user):
-        cleanup = SpaceRoleCleanupMixin()
-        for space_role in list(SpaceRole.objects.filter(member=user).select_related('space')):
-            cleanup.cleanup_space_role(space_role, delete_habits=True)
-
-    @staticmethod
-    def _delete_firebase_user(firebase_uid):
-        try:
-            firebase_auth.delete_user(firebase_uid)
-        except firebase_auth.UserNotFoundError:
-            # Already gone from Firebase, which is the state we want.
-            logger.warning('Firebase user %s was already deleted', firebase_uid)
 
     def get_serializer_class(self):
         if self.request is not None and self.request.method == 'PUT':
@@ -186,16 +171,54 @@ class UsernameAndEmailSearchView(generics.ListAPIView):
     
     def filter_queryset(self, queryset):
         search_query = self.request.query_params.get('search', '')
-        # if the search query parameter is blank or it does not exist, do not show any result
-        if not search_query.strip():
+        # if there is nothing to search for, do not show any result. The terms are what the filter actually
+        # matches on: input such as ',' or '""' has none, which would list every user
+        if not any(term.strip() for term in SearchFilter().get_search_terms(self.request)):
             return User.objects.none()
         queryset = super().filter_queryset(queryset)
+        # Neither side of a block turns up for the other
+        me = self.request.user
+        queryset = queryset.exclude(blocks_made__blocked=me).exclude(blocks_received__blocker=me)
 
         # return queryset;
         return sorted(queryset, key=lambda user: (search_query.lower() in user.username.lower()), reverse=True)
     
     
     
+class BlockListApiView(generics.ListAPIView):
+    """
+    GET  /v1/blocks/            the users the request user has blocked
+    POST /v1/blocks/ {user_id}  blocks somebody the request user shares a space with
+    """
+    serializer_class = BlockedUserSerializer
+    pagination_class = None
+    filter_backends = []
+
+    def get_queryset(self):
+        return Block.objects.filter(blocker=self.request.user).select_related('blocked')
+
+    def post(self, request, *args, **kwargs):
+        serializer = BlockUserSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        user_id = serializer.validated_data['user_id']
+        if user_id == request.user.id:
+            raise ValidationError({'detail': 'You cannot block yourself.'})
+        # Only somebody met in a space, so this cannot be used to look up who exists
+        target = User.objects.filter(pk=user_id, user_spaces__members=request.user).first()
+        if target is None:
+            raise NotFound('There is nobody like that to block.')
+        block = block_user(request.user, target)
+        return Response(BlockedUserSerializer(block).data, status=status.HTTP_201_CREATED)
+
+
+class UnblockApiView(generics.GenericAPIView):
+    """DELETE /v1/blocks/{user_pk}/"""
+
+    def delete(self, request, user_pk):
+        Block.objects.filter(blocker=request.user, blocked_id=user_pk).delete()
+        return Response(status=status.HTTP_204_NO_CONTENT)
+
+
 class CheckEmailUsernameView(generics.RetrieveAPIView):
     """
     Checks if either the email or username sent in the request paramterers already exist or not, returns { email_taken: true } or { username_taken: true } 
@@ -215,6 +238,14 @@ class CheckEmailUsernameView(generics.RetrieveAPIView):
 
         email = email_serializer.validated_data.get('email')
         username = username_serializer.validated_data.get('username')
+
+        # Open to anyone and reveals who has an account, so only so many addresses can be tried. The signup
+        # form carries on when refused: Firebase rejects a taken address by itself
+        if email and is_ratelimited(request, group='email-lookup', key='ip', rate=EMAIL_LOOKUP_RATE, increment=True):
+            return Response(
+                {'detail': 'Too many requests. Please try again later.', 'error': {'code': 'RATE_LIMIT_EXCEEDED'}},
+                status=status.HTTP_429_TOO_MANY_REQUESTS,
+            )
 
         user_with_email = User.objects.filter(email__iexact=email).exists() if email else False
         user_with_username = User.objects.filter(username=username.strip().lower()).exists() if username else False

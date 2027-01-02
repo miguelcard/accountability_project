@@ -11,6 +11,10 @@ django.filter==25.1
 firebase-admin==7.8.0
 django-ratelimit==4.1.0
 resend==2.60.0
+# production server, static files and the Redis cache backend used for rate limits
+gunicorn==27.0.1
+whitenoise==6.12.0
+redis==8.2.1
 
 # libraries for API documentation (just development)
 pyyaml==6.0.5

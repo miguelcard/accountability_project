@@ -24,6 +24,9 @@ def token_for(uid: str, provider: str = 'anonymous', email: str = '') -> dict:
     return {'uid': uid, 'email': email, 'firebase': {'sign_in_provider': provider}}
 
 
+TERMS = '2026-12-31'
+
+
 class FirebaseGuestTestCase(TestCase):
     """Client whose requests carry a (mocked) Firebase token for `self.token`."""
 
@@ -85,8 +88,47 @@ class GuestWithoutProfileApiTests(FirebaseGuestTestCase):
 
 
 class ChoosingAUsernameTests(FirebaseGuestTestCase):
-    def _choose(self, username):
-        return self.client.patch(reverse('user'), {'username': username}, format='json')
+    def _choose(self, username, terms_version=TERMS):
+        body = {'username': username} if terms_version is None else {'username': username, 'terms_version': terms_version}
+        return self.client.patch(reverse('user'), body, format='json')
+
+    def test_accepting_the_terms_is_recorded(self):
+        resp = self._choose('miggy')
+
+        self.assertEqual(resp.data['terms_version'], TERMS)
+        user = User.objects.get()
+        self.assertEqual(user.terms_version.isoformat(), TERMS)
+        self.assertIsNotNone(user.terms_accepted_at)
+
+    def test_no_account_is_created_without_accepting_the_terms(self):
+        for bad in (None, '', 'yes', True):
+            with self.subTest(terms_version=bad):
+                resp = self.client.patch(reverse('user'), {'username': 'miggy', 'terms_version': bad}, format='json')
+
+                self.assertEqual(resp.status_code, 400)
+                self.assertIn('terms_version', resp.data)
+        self.assertEqual(self._choose('miggy', terms_version=None).status_code, 400)
+        self.assertNoUserCreated()
+
+    def test_an_existing_account_can_accept_newer_terms_but_not_go_back(self):
+        self._choose('miggy')
+
+        self.client.patch(reverse('user'), {'terms_version': '2027-05-01'}, format='json')
+        accepted_at = User.objects.get().terms_accepted_at
+        self.client.patch(reverse('user'), {'terms_version': '2020-01-01'}, format='json')
+
+        user = User.objects.get()
+        self.assertEqual(user.terms_version.isoformat(), '2027-05-01')
+        self.assertEqual(user.terms_accepted_at, accepted_at)
+
+    def test_a_suspended_account_is_refused(self):
+        self._choose('miggy')
+        User.objects.update(is_active=False)
+
+        for url in (reverse('user'), reverse('spaces')):
+            resp = self.client.get(url)
+            self.assertEqual(resp.status_code, 403, url)
+            self.assertEqual(resp.data['error']['code'], 'ACCOUNT_SUSPENDED', url)
 
     def test_choosing_a_username_creates_the_user_with_it(self):
         resp = self._choose('MiGgY')
@@ -116,7 +158,9 @@ class ChoosingAUsernameTests(FirebaseGuestTestCase):
         self.assertFalse(user.is_anonymous_firebase_user)
 
     def test_only_the_username_is_read_when_creating(self):
-        self.client.patch(reverse('user'), {'username': 'miggy', 'email': 'evil@test.com', 'is_staff': True}, format='json')
+        self.client.patch(
+            reverse('user'), {'username': 'miggy', 'terms_version': TERMS, 'email': 'evil@test.com', 'is_staff': True}, format='json'
+        )
         user = User.objects.get()
         self.assertEqual(user.email, 'uid_guest@anonymous.firebase')
         self.assertFalse(user.is_staff)
@@ -190,8 +234,19 @@ class InviteSignupCreatesTheUserTests(FirebaseGuestTestCase):
         self.accept_url = reverse('invite-accept')
         self.users_before = User.objects.count()
 
-    def _accept(self, **extra):
+    def _accept(self, terms_version=TERMS, **extra):
+        if terms_version is not None:
+            extra['terms_version'] = terms_version
         return self.client.post(self.accept_url, {'token': str(self.invite.token), **extra}, format='json')
+
+    def test_accepting_an_invite_as_a_new_person_needs_the_terms(self):
+        resp = self._accept(username='newbie', terms_version=None)
+
+        self.assertEqual(resp.status_code, 400)
+        self.assertIn('terms_version', resp.data)
+        self.assertEqual(User.objects.count(), self.users_before)
+        self.invite.refresh_from_db()
+        self.assertFalse(self.invite.accepted)
 
     def test_accepting_creates_the_user_with_the_chosen_username_and_joins_the_space(self):
         resp = self._accept(username='Newbie')

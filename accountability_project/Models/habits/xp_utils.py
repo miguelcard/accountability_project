@@ -278,6 +278,7 @@ def _award_xp_core(
     """
     from Models.habits.models import UserXPLedger  # local import
 
+    times = max(times, 1)
     p_end = period_end_for(period_start, time_frame)
 
     # Never award XP for a period that hasn't fully closed yet

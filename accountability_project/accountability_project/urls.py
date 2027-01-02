@@ -23,11 +23,11 @@ from drf_spectacular.views import SpectacularAPIView, SpectacularRedocView, Spec
 
 urlpatterns = [
     path('admin/', admin.site.urls),
-    path('api-auth/', include('rest_framework.urls', namespace='rest_framework')),
     path('api/', include('Models.users.api.urls')),
     path('api/', include('Models.habits.api.urls')),
     path('api/', include('Models.spaces.api.urls')),
     path('api/', include('Models.notifications.api.urls')),
+    path('api/', include('Models.reports.api.urls')),
 ]
 
 """ configuration for API documentation """
